@@ -2,5 +2,7 @@
 /bazel-*
 
 # run.sh / observer diagnostics and workload output
-results/**/*.log
+# Submitted captures live in artifacts/
+results/*
+!results/README.md
 */*/updates.log
