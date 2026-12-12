@@ -10,6 +10,8 @@
 
 /* TASK_RUNNING: a task switched out in this state was preempted. */
 #define TASK_RUNNING_STATE 0
+/* TASK_DEAD: the last switch-out of an exiting thread. */
+#define TASK_DEAD_STATE 0x80
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -21,6 +23,10 @@ const volatile __u64 alert_ns;
 const volatile bool follow_children;
 /* Stop a target right after exec() until user space attached its uprobe. */
 const volatile bool stop_on_exec;
+const volatile __u32 page_size = 4096;
+
+/* Children that could not be followed (targets map or ring buffer full). */
+__u64 follow_failures;
 
 #define SIGSTOP_NR 19
 
@@ -92,7 +98,6 @@ struct {
 
 static const struct ext_stats zero_ext;
 static const struct tstate zero_tstate;
-static const struct rss_val zero_rss;
 
 static __always_inline bool is_target_tgid(__u32 tgid)
 {
@@ -186,6 +191,7 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct syscall_stats *s;
+	struct ext_stats *e;
 	struct tstate *t;
 	__u64 ts;
 
@@ -197,6 +203,9 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 		s = this_cpu_stats();
 		if (s)
 			s->start_failures++;
+		e = get_ext(pid_tgid >> 32);
+		if (e)
+			e->sc_start_failures++;
 	}
 
 	/* bonus: snapshot per-thread counters to explain slow syscalls */
@@ -266,6 +275,10 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 		} else if (*cls == SC_WRITE) {
 			e->write_ops++;
 			e->write_bytes += ret;
+		} else if (*cls == SC_READ_MSGS) {
+			e->read_ops++;
+		} else if (*cls == SC_WRITE_MSGS) {
+			e->write_ops++;
 		} else {
 			e->sync_ops++;
 		}
@@ -338,38 +351,77 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 
 /* ---- thread / process lifecycle ------------------------------------ */
 
-static __always_inline void emit_lifecycle(__u32 type, __u32 tgid, __u32 tid,
-					   __u32 parent_tgid)
+/* Returns a zeroed event that the caller must submit, or NULL. */
+static __always_inline struct event *reserve_event(__u32 type, __u32 tgid,
+						   __u32 tid)
 {
 	struct event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
 
 	if (!ev)
-		return;
+		return NULL;
 	__builtin_memset(ev, 0, sizeof(*ev));
 	ev->type = type;
 	ev->tgid = tgid;
 	ev->tid = tid;
-	ev->parent_tgid = parent_tgid;
 	ev->ts = bpf_ktime_get_ns();
 	bpf_get_current_comm(ev->comm, sizeof(ev->comm));
-	bpf_ringbuf_submit(ev, 0);
+	return ev;
+}
+
+static __always_inline void emit_lifecycle(__u32 type, __u32 tgid, __u32 tid)
+{
+	struct event *ev = reserve_event(type, tgid, tid);
+
+	if (ev)
+		bpf_ringbuf_submit(ev, 0);
+}
+
+/* Add the current on-CPU slice of a thread to its process. */
+static __always_inline void commit_cpu(struct ext_stats *e, struct tstate *t,
+				       __u64 now)
+{
+	if (t->on_cpu && now > t->on_ts)
+		e->cpu_ns += now - t->on_ts;
+	t->on_ts = now;
 }
 
 SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
 	/* Runs in the context of the exiting thread. */
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	__u32 tid = (__u32)pid_tgid;
-
-	if (!is_target(pid_tgid))
-		return 0;
+	__u32 tgid = pid_tgid >> 32, tid = (__u32)pid_tgid;
+	struct ext_stats *e;
+	struct tstate *t;
 
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
 	/* bonus */
-	bpf_map_delete_elem(&threads, &tid);
-	emit_lifecycle(EV_THREAD_EXIT, pid_tgid >> 32, tid, 0);
+	t = bpf_map_lookup_elem(&threads, &tid);
+	e = t ? bpf_map_lookup_elem(&ext, &tgid) : NULL;
+	if (e)
+		commit_cpu(e, t, bpf_ktime_get_ns());
+
+	if (!is_target(pid_tgid)) {
+		/* a sibling that exited at the same time already untracked us */
+		if (t)
+			bpf_map_delete_elem(&threads, &tid);
+		return 0;
+	}
+
+	emit_lifecycle(EV_THREAD_EXIT, tgid, tid);
+	/*
+	 * The process is gone when its last thread exits, which need not be
+	 * the main thread. Untracking it here frees its slot, tells user space
+	 * that it ended and keeps a later process that gets the same PID from
+	 * being observed. Other threads stay in the map until on_switch() sees
+	 * their final switch-out.
+	 */
+	if (BPF_CORE_READ(task, signal, live.counter) == 0) {
+		bpf_map_delete_elem(&targets, &tgid);
+		bpf_map_delete_elem(&threads, &tid);
+	}
 	return 0;
 }
 
@@ -377,16 +429,28 @@ SEC("tp_btf/sched_process_fork")
 int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
 {
 	__u32 ptgid = parent->tgid, ctgid = child->tgid, ctid = child->pid;
+	struct event *ev;
 	__u8 one = 1;
 
 	if (!is_target_tgid(ptgid))
 		return 0;
 
 	if (ctgid == ptgid) {
-		emit_lifecycle(EV_THREAD_START, ctgid, ctid, ptgid);
+		emit_lifecycle(EV_THREAD_START, ctgid, ctid);
 	} else if (follow_children) {
-		bpf_map_update_elem(&targets, &ctgid, &one, BPF_ANY);
-		emit_lifecycle(EV_PROCESS_START, ctgid, ctid, ptgid);
+		/* Only follow children that user space gets to know about. */
+		ev = reserve_event(EV_PROCESS_START, ctgid, ctid);
+		if (!ev) {
+			__sync_fetch_and_add(&follow_failures, 1);
+			return 0;
+		}
+		ev->parent_tgid = ptgid;
+		if (bpf_map_update_elem(&targets, &ctgid, &one, BPF_ANY)) {
+			__sync_fetch_and_add(&follow_failures, 1);
+			bpf_ringbuf_discard(ev, 0);
+			return 0;
+		}
+		bpf_ringbuf_submit(ev, 0);
 	}
 	return 0;
 }
@@ -395,17 +459,32 @@ SEC("tp_btf/sched_process_exec")
 int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid,
 	     struct linux_binprm *bprm)
 {
-	__u32 tgid = p->tgid;
+	__u32 tgid = p->tgid, old_tid = old_pid;
+	__u64 old_key = ((__u64)tgid << 32) | old_tid;
+	struct event *ev;
 
 	if (!is_target_tgid(tgid))
 		return 0;
-	emit_lifecycle(EV_EXEC, tgid, p->pid, 0);
+
+	/* new address space: the old RSS values no longer apply */
+	bpf_map_delete_elem(&rss, &tgid);
+	/* exec() from a secondary thread: it takes over the main thread's id */
+	if (old_tid != p->pid) {
+		bpf_map_delete_elem(&threads, &old_tid);
+		bpf_map_delete_elem(&syscall_start, &old_key);
+	}
+
+	ev = reserve_event(EV_EXEC, tgid, p->pid);
+	if (!ev)
+		return 0; /* nobody would resume it: do not stop it */
 	/*
 	 * The new program image has not run a single instruction yet: hold it
-	 * until user space has attached the uprobe to the new executable.
+	 * until user space has attached the uprobe to the new executable. The
+	 * event is submitted after the signal, so that SIGCONT comes last.
 	 */
 	if (stop_on_exec)
-		bpf_send_signal(SIGSTOP_NR);
+		ev->stopped = bpf_send_signal(SIGSTOP_NR) == 0;
+	bpf_ringbuf_submit(ev, 0);
 	return 0;
 }
 
@@ -425,12 +504,15 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 		e = get_ext(ptgid);
 		t = get_tstate(ptid, ptgid, true, now);
 		if (e && t) {
-			if (t->on_cpu && now > t->on_ts)
-				e->cpu_ns += now - t->on_ts;
+			commit_cpu(e, t, now);
 			t->on_cpu = 0;
 			t->off_ts = now;
-			if (prev_state == TASK_RUNNING_STATE) {
-				/* preempted: still runnable, waits for a CPU */
+			if (preempt || prev_state == TASK_RUNNING_STATE) {
+				/*
+				 * Preempted: still runnable, waits for a CPU.
+				 * This includes a thread interrupted while it
+				 * was about to block (state already changed).
+				 */
 				e->involuntary_switches++;
 				t->preemptions++;
 				t->off_kind = OFF_RUNNABLE;
@@ -444,6 +526,9 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			}
 		}
 	}
+	/* An exited thread never runs again, even if its process is gone. */
+	if (ptid && (prev_state & TASK_DEAD_STATE))
+		bpf_map_delete_elem(&threads, &ptid);
 
 	if (ntid && is_target_tgid(ntgid)) {
 		e = get_ext(ntgid);
@@ -538,7 +623,7 @@ int BPF_PROG(on_migrate, struct task_struct *p, int dest_cpu)
 /* ---- memory ---------------------------------------------------------- */
 
 SEC("fentry/handle_mm_fault")
-int BPF_PROG(on_fault_enter)
+int BPF_PROG(on_fault_enter, struct vm_area_struct *vma, unsigned long address)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct tstate *t;
@@ -548,8 +633,11 @@ int BPF_PROG(on_fault_enter)
 		return 0;
 	now = bpf_ktime_get_ns();
 	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, now);
-	if (t)
+	/* a retry of the same fault keeps its first start time */
+	if (t && (!t->fault_start || t->fault_addr != address)) {
 		t->fault_start = now;
+		t->fault_addr = address;
+	}
 	return 0;
 }
 
@@ -565,11 +653,17 @@ int BPF_PROG(on_fault_exit, struct vm_area_struct *vma, unsigned long address,
 
 	if (!is_target(pid_tgid))
 		return 0;
+	/*
+	 * Same rules as the kernel's own accounting (mm_account_fault): a
+	 * fault that must be retried is counted once, when it completes.
+	 */
+	if (ret & VM_FAULT_RETRY)
+		return 0;
 	e = get_ext(pid_tgid >> 32);
 	if (!e)
 		return 0;
 	e->faults++;
-	if (ret & VM_FAULT_MAJOR)
+	if ((ret & VM_FAULT_MAJOR) || (flags & FAULT_FLAG_TRIED))
 		e->major_faults++;
 	t = bpf_map_lookup_elem(&threads, &tid);
 	if (t) {
@@ -582,11 +676,35 @@ int BPF_PROG(on_fault_exit, struct vm_area_struct *vma, unsigned long address,
 	return 0;
 }
 
+/*
+ * rss_stat only reports the counter that changed. For a process that was
+ * already running, start from the current value of all counters. The per-CPU
+ * part of the counters is ignored, so a seeded value can be slightly off until
+ * the kernel reports that counter.
+ */
+static __always_inline void seed_rss(struct rss_val *r)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct mm_struct *mm = BPF_CORE_READ(task, mm);
+	struct percpu_counter *c;
+	__s64 pages;
+	int i;
+
+	__builtin_memset(r, 0, sizeof(*r));
+	if (!mm)
+		return;
+	c = __builtin_preserve_access_index(&mm->rss_stat[0]);
+	for (i = 0; i < RSS_MEMBERS; i++) {
+		pages = BPF_CORE_READ(c + i, count);
+		r->member[i] = pages > 0 ? pages * page_size : 0;
+	}
+}
+
 SEC("tracepoint/kmem/rss_stat")
 int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 {
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
-	struct rss_val *r;
+	struct rss_val *r, seed;
 	int m = ctx->member;
 
 	/* curr: the counter belongs to the current task's mm */
@@ -596,13 +714,13 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 		return 0;
 	r = bpf_map_lookup_elem(&rss, &tgid);
 	if (!r) {
-		bpf_map_update_elem(&rss, &tgid, &zero_rss, BPF_NOEXIST);
+		seed_rss(&seed);
+		bpf_map_update_elem(&rss, &tgid, &seed, BPF_NOEXIST);
 		r = bpf_map_lookup_elem(&rss, &tgid);
 		if (!r)
 			return 0;
 	}
 	r->member[m] = ctx->size;
-	r->seen_mask |= 1ULL << m;
 	return 0;
 }
 
@@ -621,6 +739,8 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
  */
 #define LAYOUT_NATURAL_OFFSET (-20)
 #define LAYOUT_PACKED_OFFSET 11
+/* Older timestamps are garbage; queued messages can wait for over a minute. */
+#define MAX_MSG_AGE_NS (300 * NSEC_PER_SEC)
 
 static __always_inline __u64 read_sent_ts(const char *p, __u64 now)
 {
@@ -632,7 +752,7 @@ static __always_inline __u64 read_sent_ts(const char *p, __u64 now)
 	if (ts.sec <= 0 || ts.nsec < 0 || ts.nsec >= (__s64)NSEC_PER_SEC)
 		return 0;
 	sent = (__u64)ts.sec * NSEC_PER_SEC + (__u64)ts.nsec;
-	if (sent > now || now - sent > 60 * NSEC_PER_SEC)
+	if (sent > now || now - sent > MAX_MSG_AGE_NS)
 		return 0;
 	return sent;
 }

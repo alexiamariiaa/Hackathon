@@ -94,8 +94,9 @@ observe_and_resume() {
 	done
 
 	: >"$log"
+	# -s: the wrapper exec()s the workload; hold it until the uprobe is ready
 	# shellcheck disable=SC2086 # OBSERVER_ARGS is a list of options
-	$sudo "$bin/observer/observer" ${OBSERVER_ARGS:-} "$target" \
+	$sudo "$bin/observer/observer" -s ${OBSERVER_ARGS:-} "$target" \
 		>"$out" 2>"$log" &
 	pids+=("$!")
 	for i in $(seq 500); do

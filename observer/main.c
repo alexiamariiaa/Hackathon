@@ -19,6 +19,10 @@
 
 #define SAMPLE_INTERVAL_SEC 1
 #define DEFAULT_TOP_N 5
+#define MAX_INTERVAL_SEC 86400.0
+#define MAX_DURATION_SEC 1e9
+/* How long a target stopped on exec is resumed for, see struct target. */
+#define RELEASE_NS (500 * 1000000ULL)
 
 static volatile sig_atomic_t stopping;
 
@@ -104,6 +108,7 @@ struct options {
 	bool basic;		/* only the fields required by the task */
 	bool live;
 	bool no_uprobe;
+	bool stop_on_exec;
 	int top_n;
 };
 
@@ -144,12 +149,13 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt,
 
 struct target {
 	pid_t pid;
-	bool alive;
 	bool done;
 	bool have_prev;
+	bool uprobe_tried;
 	/*
-	 * After exec the BPF side stops the target with SIGSTOP; the signal may
-	 * land after our first SIGCONT, so keep resuming it for a short while.
+	 * With --stop-on-exec the BPF side stops the target with SIGSTOP. The
+	 * kernel may deliver it slightly late, after our first SIGCONT, so keep
+	 * resuming the target for a short while.
 	 */
 	__u64 release_until;
 	struct ext_stats prev;
@@ -166,6 +172,8 @@ static struct observer_bpf *skel;
 static int ncpus;
 static struct ext_stats *ext_percpu;
 static struct syscall_stats *stats_percpu;
+static __u32 *thread_keys;
+static struct tstate *thread_vals;
 static struct syscall_stats stats_prev;
 
 static __u64 mono_ns(void)
@@ -185,14 +193,18 @@ static const char *sc_name(__u32 nr, char *buf, size_t len)
 	return buf;
 }
 
-/* Copy a kernel comm into a JSON-safe string. */
+/*
+ * Copy a kernel comm into a JSON-safe string. A process can put any bytes in
+ * its name, so everything except printable ASCII is replaced.
+ */
 static void json_comm(char *dst, const char *src)
 {
 	int i;
 
 	for (i = 0; i < COMM_LEN - 1 && src[i]; i++)
 		dst[i] = (src[i] == '"' || src[i] == '\\' ||
-			  (unsigned char)src[i] < 0x20) ? '_' : src[i];
+			  (unsigned char)src[i] < 0x20 ||
+			  (unsigned char)src[i] >= 0x7f) ? '_' : src[i];
 	dst[i] = '\0';
 }
 
@@ -237,18 +249,23 @@ static int read_ext(pid_t pid, struct ext_stats *total)
 /* CPU time of threads that are on a CPU right now (not yet committed). */
 static __u64 running_cpu_ns(pid_t pid, __u64 now)
 {
-	int fd = bpf_map__fd(skel->maps.threads);
-	__u32 key, next, *prev = NULL;
-	struct tstate t;
+	__u32 count = bpf_map__max_entries(skel->maps.threads), token, i;
 	__u64 sum = 0;
 
-	while (!bpf_map_get_next_key(fd, prev, &next)) {
-		key = next;
-		prev = &key;
-		if (bpf_map_lookup_elem(fd, &key, &t))
-			continue;
-		if (t.tgid == (__u32)pid && t.on_cpu && now > t.on_ts)
-			sum += now - t.on_ts;
+	/*
+	 * Read the map in one batch: threads exit meanwhile, and iterating with
+	 * get_next_key() starts over when the current key is deleted. ENOENT
+	 * only means that the end of the map was reached.
+	 */
+	if (bpf_map_lookup_batch(bpf_map__fd(skel->maps.threads), NULL, &token,
+				 thread_keys, thread_vals, &count, NULL) &&
+	    errno != ENOENT)
+		return 0;
+	for (i = 0; i < count; i++) {
+		const struct tstate *t = &thread_vals[i];
+
+		if (t->tgid == (__u32)pid && t->on_cpu && now > t->on_ts)
+			sum += now - t->on_ts;
 	}
 	return sum;
 }
@@ -452,10 +469,17 @@ static void sample_target(struct target *t, double wall_s, __u64 now)
 			base.duration_hist[b] = d.sc_hist[b];
 		base.errors = d.sc_errors;
 		base.unmatched_exits = d.sc_unmatched;
+		base.start_failures = d.sc_start_failures;
 	}
 
 	cpu_total = e.cpu_ns + running_cpu_ns(t->pid, now);
-	cpu_delta = cpu_total > t->prev_cpu_ns ? cpu_total - t->prev_cpu_ns : 0;
+	/*
+	 * A thread switched out between the two reads above is in neither of
+	 * them. Never go backwards; the next sample catches up.
+	 */
+	if (cpu_total < t->prev_cpu_ns)
+		cpu_total = t->prev_cpu_ns;
+	cpu_delta = cpu_total - t->prev_cpu_ns;
 	cpu_pct = wall_s > 0 ? cpu_delta / 1e9 / wall_s * 100.0 : 0;
 
 	print_sample(t->pid, &base);
@@ -503,9 +527,11 @@ static void sample_target(struct target *t, double wall_s, __u64 now)
 			(unsigned long long)d.major_faults);
 		print_pcts("page_fault_latency_us", d.fault_log2);
 		print_rss(t->pid);
-		fprintf(out, ",\"messages\":%llu,\"messages_per_sec\":%.1f",
+		fprintf(out, ",\"messages\":%llu,\"messages_per_sec\":%.1f"
+			     ",\"messages_invalid\":%llu",
 			(unsigned long long)d.msgs,
-			wall_s > 0 ? d.msgs / wall_s : 0);
+			wall_s > 0 ? d.msgs / wall_s : 0,
+			(unsigned long long)d.msgs_invalid);
 		print_pcts("e2e_latency_us", d.e2e_log2);
 		print_hist_us("e2e_latency_histogram_us", d.e2e_log2);
 	}
@@ -568,9 +594,22 @@ static void draw_live(void)
 	nlive = 0;
 }
 
-static bool target_alive(pid_t pid)
+static bool pid_exists(pid_t pid)
 {
 	return kill(pid, 0) == 0 || errno == EPERM;
+}
+
+/*
+ * The BPF side removes a process from the targets map when its last thread
+ * exits. kill() alone is not enough: it also succeeds for zombies.
+ */
+static bool target_alive(pid_t pid)
+{
+	__u32 key = pid;
+	__u8 val;
+
+	return !bpf_map__lookup_elem(skel->maps.targets, &key, sizeof(key),
+				     &val, sizeof(val), 0) && pid_exists(pid);
 }
 
 static void attach_uprobe(struct target *t)
@@ -581,6 +620,7 @@ static void attach_uprobe(struct target *t)
 
 	if (opt.no_uprobe)
 		return;
+	t->uprobe_tried = true;
 	snprintf(exe, sizeof(exe), "/proc/%d/exe", t->pid);
 	n = readlink(exe, path, sizeof(path) - 1);
 	if (n <= 0)
@@ -598,10 +638,9 @@ static void attach_uprobe(struct target *t)
 		logmsg(2, "observer: e2e latency uprobe on %s:map_set\n", path);
 }
 
+/* Start reporting a process; returns NULL if there is no free slot. */
 static struct target *add_target(pid_t pid)
 {
-	__u32 key = pid;
-	__u8 one = 1;
 	struct target *t;
 	int i;
 
@@ -613,10 +652,99 @@ static struct target *add_target(pid_t pid)
 	t = &targets[ntargets++];
 	memset(t, 0, sizeof(*t));
 	t->pid = pid;
-	t->alive = true;
-	bpf_map__update_elem(skel->maps.targets, &key, sizeof(key), &one,
-			     sizeof(one), BPF_ANY);
 	return t;
+}
+
+/* Tell the BPF side to observe a process given on the command line. */
+static int track_pid(pid_t pid)
+{
+	__u32 key = pid;
+	__u8 one = 1;
+
+	return bpf_map__update_elem(skel->maps.targets, &key, sizeof(key), &one,
+				    sizeof(one), BPF_ANY);
+}
+
+/* Drop everything the BPF side keeps for a process. */
+static void forget_pid(pid_t pid)
+{
+	int fd = bpf_map__fd(skel->maps.per_syscall);
+	struct sc_key sc = { .tgid = pid };
+	__u32 key = pid;
+
+	bpf_map__delete_elem(skel->maps.targets, &key, sizeof(key), 0);
+	bpf_map__delete_elem(skel->maps.ext, &key, sizeof(key), 0);
+	bpf_map__delete_elem(skel->maps.rss, &key, sizeof(key), 0);
+	for (sc.nr = 0; sc.nr < MAX_SYSCALL_NR; sc.nr++)
+		bpf_map_delete_elem(fd, &sc);
+}
+
+/* Free the slots of the processes that reported their last interval. */
+static void remove_done_targets(void)
+{
+	int i, kept = 0;
+
+	for (i = 0; i < ntargets; i++) {
+		if (targets[i].done) {
+			bpf_link__destroy(targets[i].uprobe);
+			forget_pid(targets[i].pid);
+			continue;
+		}
+		if (kept != i)
+			targets[kept] = targets[i];
+		kept++;
+	}
+	ntargets = kept;
+}
+
+static struct target *find_target(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < ntargets; i++)
+		if (targets[i].pid == pid)
+			return &targets[i];
+	return NULL;
+}
+
+static void warn_unfollowed(void)
+{
+	static __u64 reported;
+	__u64 failures = skel->bss->follow_failures;
+
+	if (failures == reported)
+		return;
+	logmsg(1, "observer: %llu child process(es) not followed "
+		  "(at most %d at a time)\n",
+	       (unsigned long long)(failures - reported), MAX_TARGETS);
+	reported = failures;
+}
+
+/*
+ * Let go of every target stopped by --stop-on-exec. No new process may be
+ * stopped once we stop listening, so the order matters: detach the program
+ * that stops them, handle the events it already sent, resume the targets.
+ */
+static void release_stopped_targets(struct ring_buffer *rb)
+{
+	bool pending;
+	int i;
+
+	if (!opt.stop_on_exec)
+		return;
+	bpf_link__destroy(skel->links.on_exec);
+	skel->links.on_exec = NULL;
+	do {
+		usleep(10000); /* also lets a running on_exec() finish */
+		ring_buffer__consume(rb);
+		pending = false;
+		for (i = 0; i < ntargets; i++) {
+			if (targets[i].release_until <= mono_ns())
+				continue;
+			kill(targets[i].pid, SIGCONT);
+			pending = true;
+		}
+	} while (pending);
 }
 
 static const char *verdict(const struct event *e, char *buf, size_t len)
@@ -654,7 +782,6 @@ static int on_event(void *ctx, void *data, size_t size)
 	const struct event *e = data;
 	char comm[COMM_LEN], nb[32], vb[160];
 	struct target *t;
-	int i;
 
 	(void)ctx;
 	if (size < sizeof(*e))
@@ -670,34 +797,32 @@ static int on_event(void *ctx, void *data, size_t size)
 			e->type == EV_THREAD_START ? "thread_start" :
 						     "thread_exit",
 			e->tgid, e->tid, comm);
-		if (e->type == EV_THREAD_EXIT && e->tid == e->tgid)
-			for (i = 0; i < ntargets; i++)
-				if (targets[i].pid == (pid_t)e->tgid)
-					targets[i].alive = false;
 		break;
 	case EV_PROCESS_START:
 		fprintf(out, "{\"timestamp\":%lld,\"event\":\"process_start\""
 			     ",\"pid\":%u,\"parent_pid\":%u,\"comm\":\"%s\"}\n",
 			(long long)time(NULL), e->tgid, e->parent_tgid, comm);
 		t = add_target(e->tgid);
-		if (t)
+		if (t) {
 			logmsg(1, "observer: following child %d\n", t->pid);
+		} else {
+			logmsg(1, "observer: no free slot for child %u\n", e->tgid);
+			forget_pid(e->tgid);
+		}
 		/* the child exec()s later; its uprobe is attached lazily */
 		break;
 	case EV_EXEC:
 		fprintf(out, "{\"timestamp\":%lld,\"event\":\"exec\",\"pid\":%u"
 			     ",\"comm\":\"%s\"}\n",
 			(long long)time(NULL), e->tgid, comm);
-		for (i = 0; i < ntargets; i++) {
-			if (targets[i].pid != (pid_t)e->tgid)
-				continue;
-			attach_uprobe(&targets[i]);
-			/* the BPF side stopped it right after exec */
-			if (!opt.no_uprobe) {
-				kill(targets[i].pid, SIGCONT);
-				targets[i].release_until =
-					mono_ns() + 500 * 1000000ULL;
-			}
+		t = find_target(e->tgid);
+		if (t)
+			attach_uprobe(t);
+		/* resume it even if we have no slot for it */
+		if (e->stopped) {
+			kill((pid_t)e->tgid, SIGCONT);
+			if (t)
+				t->release_until = mono_ns() + RELEASE_NS;
 		}
 		break;
 	case EV_SLOW_SYSCALL:
@@ -737,10 +862,9 @@ static int on_event(void *ctx, void *data, size_t size)
 static void fill_sc_class(void)
 {
 	static const char *const rd[] = { "read", "readv", "pread64",
-		"preadv", "preadv2", "recvfrom", "recvmsg", "recvmmsg" };
+		"preadv", "preadv2", "recvfrom", "recvmsg" };
 	static const char *const wr[] = { "write", "writev", "pwrite64",
-		"pwritev", "pwritev2", "sendto", "sendmsg", "sendmmsg",
-		"sendfile" };
+		"pwritev", "pwritev2", "sendto", "sendmsg", "sendfile" };
 	static const char *const sy[] = { "fsync", "fdatasync" };
 	size_t n = sizeof(syscall_names) / sizeof(syscall_names[0]), i, j;
 
@@ -759,6 +883,10 @@ static void fill_sc_class(void)
 		for (j = 0; j < sizeof(sy) / sizeof(sy[0]); j++)
 			if (!strcmp(syscall_names[i], sy[j]))
 				cls = SC_SYNC;
+		if (!strcmp(syscall_names[i], "recvmmsg"))
+			cls = SC_READ_MSGS;
+		if (!strcmp(syscall_names[i], "sendmmsg"))
+			cls = SC_WRITE_MSGS;
 		if (cls != SC_OTHER)
 			bpf_map__update_elem(skel->maps.sc_class, &key,
 					     sizeof(key), &cls, sizeof(cls),
@@ -779,7 +907,8 @@ static int setup_bpf(pid_t first_pid, bool optional)
 	skel->rodata->target_tgid = first_pid;
 	skel->rodata->alert_ns = opt.alert_us * 1000ULL;
 	skel->rodata->follow_children = opt.follow;
-	skel->rodata->stop_on_exec = !opt.no_uprobe;
+	skel->rodata->stop_on_exec = opt.stop_on_exec;
+	skel->rodata->page_size = sysconf(_SC_PAGESIZE);
 	if (!optional) {
 		bpf_program__set_autoload(skel->progs.on_fault_enter, false);
 		bpf_program__set_autoload(skel->progs.on_fault_exit, false);
@@ -811,9 +940,33 @@ static void usage(const char *prog)
 		"  -b, --basic          print only the required fields\n"
 		"  -L, --live           live dashboard on stderr\n"
 		"  -U, --no-uprobe      no end-to-end market latency uprobe\n"
+		"  -s, --stop-on-exec   pause a target after exec() until the uprobe is\n"
+		"                       attached, so that no message is missed\n"
 		"  -v, --verbose        more diagnostics (repeatable)\n"
 		"  -q, --quiet          no diagnostics\n",
 		prog, DEFAULT_TOP_N);
+}
+
+/* Parse a number in [min, max]; also rejects nan, inf and empty strings. */
+static int parse_double(const char *str, double min, double max, double *val)
+{
+	char *end;
+
+	*val = strtod(str, &end);
+	if (end == str || *end || !(*val >= min && *val <= max))
+		return -1;
+	return 0;
+}
+
+static int parse_long(const char *str, long min, long max, long *val)
+{
+	char *end;
+
+	errno = 0;
+	*val = strtol(str, &end, 10);
+	if (errno || end == str || *end || *val < min || *val > max)
+		return -1;
+	return 0;
 }
 
 static int parse_args(int argc, char **argv)
@@ -829,25 +982,26 @@ static int parse_args(int argc, char **argv)
 		{ "basic", no_argument, NULL, 'b' },
 		{ "live", no_argument, NULL, 'L' },
 		{ "no-uprobe", no_argument, NULL, 'U' },
+		{ "stop-on-exec", no_argument, NULL, 's' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "quiet", no_argument, NULL, 'q' },
 		{ "help", no_argument, NULL, 'h' },
 		{ 0 }
 	};
-	char *end;
+	long val;
 	int c;
 
-	while ((c = getopt_long(argc, argv, "i:d:o:l:a:ft:bLUvqh", lopts,
+	while ((c = getopt_long(argc, argv, "i:d:o:l:a:ft:bLUsvqh", lopts,
 				NULL)) != -1) {
 		switch (c) {
 		case 'i':
-			opt.interval = strtod(optarg, &end);
-			if (*end || opt.interval < 0.05)
+			if (parse_double(optarg, 0.05, MAX_INTERVAL_SEC,
+					 &opt.interval))
 				return -1;
 			break;
 		case 'd':
-			opt.duration = strtod(optarg, &end);
-			if (*end || opt.duration < 0)
+			if (parse_double(optarg, 0, MAX_DURATION_SEC,
+					 &opt.duration))
 				return -1;
 			break;
 		case 'o':
@@ -857,15 +1011,17 @@ static int parse_args(int argc, char **argv)
 			opt.log_path = optarg;
 			break;
 		case 'a':
-			opt.alert_us = strtoull(optarg, &end, 10);
-			if (*end)
+			if (parse_long(optarg, 0, LONG_MAX / 1000, &val))
 				return -1;
+			opt.alert_us = val;
 			break;
 		case 'f':
 			opt.follow = true;
 			break;
 		case 't':
-			opt.top_n = atoi(optarg);
+			if (parse_long(optarg, 0, MAX_SYSCALL_NR, &val))
+				return -1;
+			opt.top_n = val;
 			break;
 		case 'b':
 			opt.basic = true;
@@ -875,6 +1031,9 @@ static int parse_args(int argc, char **argv)
 			break;
 		case 'U':
 			opt.no_uprobe = true;
+			break;
+		case 's':
+			opt.stop_on_exec = true;
 			break;
 		case 'v':
 			opt.verbosity++;
@@ -925,10 +1084,31 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	if (parse_pid(argv[optind], &pid)) {
-		usage(argv[0]);
+	if (argc - optind > MAX_TARGETS) {
+		logmsg(0, "Too many processes (at most %d)\n", MAX_TARGETS);
 		goto out;
 	}
+	/* from the last to the first, so that pid ends up as the first one */
+	for (i = argc - 1; i >= optind; i--) {
+		if (parse_pid(argv[i], &pid)) {
+			usage(argv[0]);
+			goto out;
+		}
+		if (!pid_exists(pid)) {
+			logmsg(0, "Process %d does not exist\n", pid);
+			goto out;
+		}
+	}
+
+	/*
+	 * Handled before anything is attached: whatever ends the observer, the
+	 * targets must be released. SIGPIPE: the reader of our output is gone.
+	 */
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGHUP, on_signal);
+	signal(SIGPIPE, on_signal);
+
 	err = setup_bpf(pid, true);
 	if (err) {
 		logmsg(1, "observer: optional probes unavailable (%s), "
@@ -942,18 +1122,14 @@ int main(int argc, char **argv)
 	}
 	fill_sc_class();
 
-	for (i = optind; i < argc; i++) {
-		struct target *t;
-
-		if (parse_pid(argv[i], &pid)) {
-			usage(argv[0]);
-			goto out;
-		}
-		t = add_target(pid);
-		if (t)
-			attach_uprobe(t);
+	thread_keys = calloc(bpf_map__max_entries(skel->maps.threads),
+			     sizeof(*thread_keys));
+	thread_vals = calloc(bpf_map__max_entries(skel->maps.threads),
+			     sizeof(*thread_vals));
+	if (!thread_keys || !thread_vals) {
+		perror("calloc");
+		goto out;
 	}
-	single_mode = ntargets == 1 && !opt.follow;
 
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.events), on_event, NULL,
 			      NULL);
@@ -962,8 +1138,20 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
+	for (i = optind; i < argc; i++) {
+		struct target *t;
+
+		if (parse_pid(argv[i], &pid))
+			goto out; /* checked above */
+		t = add_target(pid);
+		if (!t || track_pid(pid)) {
+			logmsg(0, "Cannot observe process %d\n", pid);
+			goto out;
+		}
+		attach_uprobe(t);
+	}
+	single_mode = ntargets == 1 && !opt.follow;
+
 	/* run.sh waits for this line: the programs are attached now */
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", targets[0].pid);
 	for (i = 1; i < ntargets; i++)
@@ -973,8 +1161,6 @@ int main(int argc, char **argv)
 	deadline = start + (__u64)(opt.interval * 1e9);
 	while (!stopping) {
 		long wait_ms;
-		bool any_alive = false;
-		int n = ntargets;
 
 		now = mono_ns();
 		wait_ms = deadline > now ? (long)((deadline - now) / 1000000) : 0;
@@ -997,22 +1183,19 @@ int main(int argc, char **argv)
 		if (now < deadline)
 			continue;
 
-		for (i = 0; i < n; i++) {
+		ring_buffer__consume(rb);
+		warn_unfollowed();
+		for (i = 0; i < ntargets; i++) {
 			struct target *t = &targets[i];
+			/* checked first: the last sample must be complete */
+			bool alive = target_alive(t->pid);
 
-			if (t->done)
-				continue; /* already reported its last interval */
-			if (!t->uprobe && t->alive && !t->have_prev &&
-			    i >= 1 && opt.follow)
-				attach_uprobe(t);
+			if (alive && !t->uprobe_tried)
+				attach_uprobe(t); /* forked without exec() */
 			sample_target(t, (now - last) / 1e9, now);
-			if (!t->alive || !target_alive(t->pid)) {
-				t->alive = false;
-				t->done = true; /* this was its last interval */
-			} else {
-				any_alive = true;
-			}
+			t->done = !alive;
 		}
+		remove_done_targets();
 		if (opt.live)
 			draw_live();
 		last = now;
@@ -1020,7 +1203,9 @@ int main(int argc, char **argv)
 		if (deadline < now)
 			deadline = now + (__u64)(opt.interval * 1e9);
 
-		if (!any_alive) {
+		if (!ntargets)
+			ring_buffer__consume(rb); /* children that just started */
+		if (!ntargets) {
 			logmsg(1, "observer: all targets exited\n");
 			break;
 		}
@@ -1030,16 +1215,16 @@ int main(int argc, char **argv)
 	ret = 0;
 
 out:
+	if (rb)
+		release_stopped_targets(rb);
 	ring_buffer__free(rb);
-	for (i = 0; i < ntargets; i++) {
+	for (i = 0; i < ntargets; i++)
 		bpf_link__destroy(targets[i].uprobe);
-		/* never leave a target held by the exec stop behind */
-		if (skel && !opt.no_uprobe && targets[i].alive)
-			kill(targets[i].pid, SIGCONT);
-	}
 	observer_bpf__destroy(skel);
 	free(stats_percpu);
 	free(ext_percpu);
+	free(thread_keys);
+	free(thread_vals);
 	if (out && out != stdout)
 		fclose(out);
 	if (diag && diag != stderr)

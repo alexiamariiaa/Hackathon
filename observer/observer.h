@@ -26,7 +26,8 @@ struct syscall_stats {
 /* Highest syscall number we keep per-syscall statistics for. */
 #define MAX_SYSCALL_NR 512
 
-#define MAX_TARGETS 64
+/* Processes observed at the same time. */
+#define MAX_TARGETS 256
 
 #define COMM_LEN 16
 
@@ -36,6 +37,8 @@ enum sc_class {
 	SC_READ = 1,  /* read, recvfrom, ... : ret = bytes read */
 	SC_WRITE = 2, /* write, sendto, ... : ret = bytes written */
 	SC_SYNC = 3,  /* fsync, fdatasync */
+	SC_READ_MSGS = 4,  /* recvmmsg: ret = messages, not bytes */
+	SC_WRITE_MSGS = 5, /* sendmmsg: ret = messages, not bytes */
 };
 
 /*
@@ -47,6 +50,7 @@ struct ext_stats {
 	__u64 sc_hist[SYSCALL_HIST_BUCKETS];
 	__u64 sc_errors;
 	__u64 sc_unmatched;
+	__u64 sc_start_failures;
 	__u64 sc_log2[LOG2_BUCKETS];
 
 	/* I/O through read/write-like syscalls */
@@ -125,6 +129,7 @@ struct tstate {
 	__u32 pad2;
 
 	__u64 fault_start;
+	__u64 fault_addr;
 };
 
 enum off_kind {
@@ -137,7 +142,6 @@ enum off_kind {
 #define RSS_MEMBERS 4
 struct rss_val {
 	__s64 member[RSS_MEMBERS];
-	__u64 seen_mask;
 };
 
 enum event_type {
@@ -164,7 +168,7 @@ struct event {
 	__u32 faults;
 	__u32 voluntary;
 	__u32 parent_tgid;
-	__u32 pad;
+	__u32 stopped; /* EV_EXEC: held with SIGSTOP until user space resumes it */
 	char comm[COMM_LEN];
 	char culprit[COMM_LEN];
 };

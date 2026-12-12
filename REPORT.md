@@ -125,10 +125,11 @@ observer [options] PID [PID...]
   -b, --basic          doar câmpurile cerute în enunț
   -L, --live           dashboard live în terminal (stderr)
   -U, --no-uprobe      fără uprobe-ul de latență end-to-end
+  -s, --stop-on-exec   oprește ținta după exec() până se atașează uprobe-ul
   -v / -q              mai mult / deloc diagnostic
 ```
 
-Cu mai multe PID-uri, ținta nu mai e o constantă `rodata`, ci un map `targets`, iar fiecare proces primește linia lui. Observerul se oprește singur după ultimul interval al ultimului proces țintă.
+Cu mai multe PID-uri, ținta nu mai e o constantă `rodata`, ci un map `targets` (cel mult 256 de procese simultan), iar fiecare proces primește linia lui. Când îi iese ultimul thread, procesul e scos din map și locul se eliberează. Observerul se oprește singur după ultimul interval al ultimului proces țintă.
 
 ### 5.2 Metrici noi în fiecare sample
 
@@ -144,9 +145,9 @@ Cu mai multe PID-uri, ținta nu mai e o constantă `rodata`, ci un map `targets`
 | `wakeup_latency_us` | wakeup -> switch-in | cât trece de la trezire (ex. date sosite pe IPC) până rulează efectiv |
 | `cross_process_wakeups` | `sched_wakeup` | treziri venite de la alt proces observat (ex. producerul trezește consumerul) |
 | `cpu_migrations` | `tp_btf/sched_migrate_task` | |
-| `page_faults`, `minor_page_faults`, `major_page_faults`, `page_fault_latency_us` | `fentry`/`fexit` pe `handle_mm_fault` | major = `VM_FAULT_MAJOR` în valoarea de retur |
-| `rss_bytes` | tracepoint `kmem/rss_stat` | file + anon + shmem, ultima valoare raportată de kernel |
-| `messages`, `messages_per_sec`, `e2e_latency_us`, `e2e_latency_histogram_us` | uprobe pe `map_set()` din consumer | latența fiecărui update de piață, vezi 5.4 |
+| `page_faults`, `minor_page_faults`, `major_page_faults`, `page_fault_latency_us` | `fentry`/`fexit` pe `handle_mm_fault` | aceleași reguli ca în kernel: un fault reluat (`VM_FAULT_RETRY`) se numără o singură dată; major = `VM_FAULT_MAJOR` sau fault reluat (`FAULT_FLAG_TRIED`) |
+| `rss_bytes` | tracepoint `kmem/rss_stat` | file + anon + shmem; contoarele pornesc de la valoarea curentă din `mm->rss_stat`, apoi se actualizează la fiecare eveniment |
+| `messages`, `messages_per_sec`, `messages_invalid`, `e2e_latency_us`, `e2e_latency_histogram_us` | uprobe pe `map_set()` din consumer | latența fiecărui update de piață, vezi 5.4 |
 
 Evenimente individuale, ca linii separate cu `"event"`: `thread_start`, `thread_exit`, `process_start` (cu `-f`), `exec`, `slow_syscall`. Sample-urile periodice au `"event":"sample"`.
 
@@ -167,9 +168,9 @@ Rezumatul alertelor din `run_all.sh`: consumerii io-intensive au 35-93 de alerte
 
 ### 5.4 Latența end-to-end a update-urilor, fără modificarea workload-ului
 
-`PacketData` conține deja timestamp-ul `CLOCK_MONOTONIC` pus de producer, dar consumerul îl ignoră. Observerul atașează un uprobe pe `map_set(map, symbol, price)` din consumer: `symbol` e un pointer în pachetul primit, deci timestamp-ul e la un offset fix de el. Se citește cu `bpf_probe_read_user()` și se scade din `bpf_ktime_get_ns()`, care folosește același ceas. Există două layout-uri în cod: shm și unix au `timestamp` primul (offset -20), iar net folosește `#pragma pack(1)` cu `symbol` primul (offset +11). Programul îl încearcă pe primul și verifică dacă valoarea e un timestamp plauzibil (în ultimele 60 s), apoi îl încearcă pe al doilea.
+`PacketData` conține deja timestamp-ul `CLOCK_MONOTONIC` pus de producer, dar consumerul îl ignoră. Observerul atașează un uprobe pe `map_set(map, symbol, price)` din consumer: `symbol` e un pointer în pachetul primit, deci timestamp-ul e la un offset fix de el. Se citește cu `bpf_probe_read_user()` și se scade din `bpf_ktime_get_ns()`, care folosește același ceas. Există două layout-uri în cod: shm și unix au `timestamp` primul (offset -20), iar net folosește `#pragma pack(1)` cu `symbol` primul (offset +11). Programul îl încearcă pe primul și verifică dacă valoarea e un timestamp plauzibil (în ultimele 300 s), apoi îl încearcă pe al doilea.
 
-Uprobe-ul trebuie atașat după `exec`, când executabilul e cel corect. Pentru asta, pe `sched_process_exec` programul BPF oprește ținta cu `bpf_send_signal(SIGSTOP)` înainte de prima instrucțiune a noului program. User space-ul atașează uprobe-ul și trimite `SIGCONT`. Așa nu se pierde niciun mesaj, iar `messages` = 100 la market-data și 10000 la io-intensive.
+Uprobe-ul trebuie atașat după `exec`, când executabilul e cel corect. Pentru asta, cu opțiunea `-s` (folosită de `run.sh`), pe `sched_process_exec` programul BPF oprește ținta cu `bpf_send_signal(SIGSTOP)` înainte de prima instrucțiune a noului program. User space-ul atașează uprobe-ul și trimite `SIGCONT`. Așa nu se pierde niciun mesaj, iar `messages` = 100 la market-data și 10000 la io-intensive.
 
 | workload / IPC | mesaje | p50 | p99 |
 |---|---|---|---|
@@ -187,7 +188,7 @@ Interpretare:
 * Latența măsoară de fapt timpul petrecut la coadă. Transportul în sine durează microsecunde.
 * La shm, cele aproximativ 0.8 s vin din pornire: `run.sh` pornește consumerul la 0.5 s după producer, iar producerul a umplut deja bufferul de 100 de intrări.
 * La socket-uri în market-data, producerul trimite toate cele 100 de mesaje imediat, consumerul le procesează în aproximativ 16 ms, deci ultimul mesaj așteaptă 16 ms.
-* La io-intensive net, lipsa backpressure-ului (5.2) se vede clar: producerul a pus tot în bufferul TCP, iar mesajele așteaptă după `fsync`-urile consumerului până la 68 s. 45 de mesaje au depășit pragul de plauzibilitate de 60 s și sunt numărate ca invalide, deci p99 real e puțin mai mare. La unix, bufferul mai mic limitează coada la aproximativ 2 s.
+* La io-intensive net, lipsa backpressure-ului (5.2) se vede clar: producerul a pus tot în bufferul TCP, iar mesajele așteaptă după `fsync`-urile consumerului până la 68 s. Rezultatele din tabel au fost generate cu un prag de plauzibilitate de 60 s: 45 de mesaje l-au depășit și nu sunt incluse. p99 de 68 s e o interpolare în bucket-ul 34-69 s, nu o valoare măsurată: mesajele incluse au cel mult 60 s. Pragul e acum 300 s, iar mesajele respinse apar în `messages_invalid`. La unix, bufferul mai mic limitează coada la aproximativ 2 s.
 
 ### 5.5 Experimente noi (`experiments.sh`)
 
@@ -227,8 +228,11 @@ Observerul adaugă aproximativ 1.1 us per syscall. Pe un storm de syscall-uri go
 ## 6. Limitări cunoscute
 
 * `cpu-intensive/shm` poate rămâne blocat la nesfârșit din cauza mutex-ului fără `PTHREAD_PROCESS_SHARED` (4.2). Rezultatele lui acoperă 30 s, impuse de `TIMEOUT`.
-* `rss_bytes` vine din tracepoint-ul `rss_stat`, deci se actualizează doar când kernelul schimbă contorul. Până la prima schimbare de după atașare valoarea e `null`.
+* `rss_bytes` vine din tracepoint-ul `rss_stat`, deci se actualizează doar când kernelul schimbă contorul. Până la prima schimbare de după atașare valoarea e `null`. Valoarea de pornire ignoră partea per-CPU a contoarelor, deci poate fi ușor diferită până când kernelul raportează contorul respectiv.
 * `cpu_time_ms` include felia curentă a thread-urilor care rulează (citită din map-ul `threads`), deci un proces care nu e scos niciodată de pe CPU tot apare corect.
 * `max_ns` din breakdown-ul per syscall e actualizat fără atomice. Poate pierde rar un maxim în caz de cursă, iar contoarele rămân exacte.
 * Uprobe-ul de latență presupune layout-ul `PacketData` din workload-uri și funcția `map_set()` în binar. Dacă nu o găsește, câmpurile `messages` rămân 0, iar restul observerului merge normal.
-* Oprirea la `exec` folosește `SIGSTOP`/`SIGCONT`. Observerul retrimite `SIGCONT` câteva sute de milisecunde după exec și la ieșire, ca ținta să nu rămână oprită dacă semnalele ajung în altă ordine (problemă întâlnită și reparată în timpul testelor).
+* Oprirea la `exec` (`-s`) folosește `SIGSTOP`/`SIGCONT` și e dezactivată implicit, pentru că modifică procesul observat. Observerul retrimite `SIGCONT` timp de 500 ms după exec. La ieșire detașează întâi programul care oprește procesele, apoi procesează evenimentele rămase și reia țintele. Dacă observerul e omorât cu `SIGKILL` exact în acel interval, ținta trebuie reluată manual cu `kill -CONT`.
+* Percentilele sunt interpolate în bucket-uri log2, deci pot diferi de valoarea reală de cel mult 2 ori.
+* `recvmmsg` și `sendmmsg` întorc numărul de mesaje, nu de bytes: se numără ca operații, fără bytes.
+* Fișierele din `results/` au fost generate înainte de corectarea numărării page fault-urilor și a timpului CPU la ieșirea thread-urilor, deci `page_faults` poate fi prea mare, iar `cpu_time_ms` din ultimul sample puțin prea mic. Rulați din nou `./run_all.sh` și `./experiments.sh` pentru valori actualizate.
