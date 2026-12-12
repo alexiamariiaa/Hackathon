@@ -10,7 +10,7 @@ import subprocess as sp
 import tempfile
 import time
 
-from check import ROOT, command, validate, wait_ready
+from check import ROOT, command, send_observer_signal, validate, wait_ready
 
 WORK = ROOT / "market-data/unix-sock"
 BIN = ROOT / "bazel-bin/market-data"
@@ -48,13 +48,13 @@ def trial(name, tmp):
                 obs = sp.Popen(command("-i", ".1", *PROFILES[name], client.pid),
                                stdout=out, stderr=err)
                 wait_ready(obs, log)
-            # Măsurăm timpul până la ieșirea consumatorului, fără încărcarea eBPF.
-            begin = time.monotonic_ns()
-            client.stdin.write(b"\n")
-            client.stdin.flush()
-            # pidfd evită rotunjirea timpilor scurți la pașii de așteptare din wait(timeout).
+            # Deschidem pidfd înainte de pornirea cronometrului ca să nu măsurăm acest syscall.
             fd = os.pidfd_open(client.pid)
             try:
+                # Măsurăm timpul până la ieșirea consumatorului, fără încărcarea eBPF.
+                begin = time.monotonic_ns()
+                client.stdin.write(b"\n")
+                client.stdin.flush()
                 ready = select.select([fd], [], [], 6)[0]
                 elapsed = (time.monotonic_ns() - begin) / 1e6
             finally:
@@ -77,10 +77,20 @@ def trial(name, tmp):
                                    for l in output.read_text().splitlines())
         return result
     finally:
-        for proc in (obs, client, server):
+        # Observerul rulează cu sudo (root), deci trebuie semnalizat prin sudo kill.
+        if obs and obs.poll() is None:
+            send_observer_signal(obs)
+            obs.wait(timeout=3)
+        killed_server = False
+        for proc in (client, server):
             if proc and proc.poll() is None:
+                if proc is server:
+                    killed_server = True
                 proc.terminate()
                 proc.wait(timeout=3)
+        # Dacă am omorât forțat serverul nostru, curățăm socketul rămas pe disc.
+        if killed_server and SOCKET.exists():
+            SOCKET.unlink(missing_ok=True)
 
 
 def main():

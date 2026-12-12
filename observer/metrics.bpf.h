@@ -137,11 +137,21 @@ int BPF_PROG(on_issue, struct request *rq)
 			return 0;
 		}
 	}
-	/* La reemitere păstrăm momentul primei trimiteri. */
-	if (bpf_map_lookup_elem(&inflight, &key))
-		__sync_fetch_and_add(&v->reissues, 1);
-	else if (bpf_map_update_elem(&inflight, &key, &st, BPF_NOEXIST))
+	/* Verificăm dacă cererea de disc (adresa struct request *) este deja în harta inflight. */
+	struct disk_start *old = bpf_map_lookup_elem(&inflight, &key);
+
+	if (old) {
+		/* Dacă intrarea veche e mai veche de 300s, probabil o cerere anterioară a fost
+		 * anulată fără block_rq_complete și kernelul a refolosit adresa în memorie: o suprascriem. */
+		if (st.ts > old->ts && st.ts - old->ts > MAX_MSG_AGE_NS)
+			bpf_map_update_elem(&inflight, &key, &st, BPF_ANY);
+		else
+			/* Altfel e o reemitere reală (reissue): păstrăm ora primei trimiteri și incrementăm contorul. */
+			__sync_fetch_and_add(&v->reissues, 1);
+	} else if (bpf_map_update_elem(&inflight, &key, &st, BPF_NOEXIST)) {
+		/* Harta inflight e plină -> contorizăm eroarea în observer_health. */
 		count_failure();
+	}
 	return 0;
 }
 

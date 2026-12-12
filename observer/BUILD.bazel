@@ -39,13 +39,14 @@ genrule(
 
 # Bonus: syscall number -> name table for this architecture, generated from
 # the C library headers (no hard-coded x86-only list).
+# Deduplicăm după număr pentru a evita avertismente -Woverride-init la compilare.
 genrule(
     name = "syscall_names_h",
     outs = ["syscall_names.h"],
     cmd = "( echo '/* generated from <sys/syscall.h> */';" +
           " echo 'static const char *const syscall_names[] = {';" +
           " printf '#include <sys/syscall.h>\\n' | cc -E -dM -x c - |" +
-          " sed -n 's/^#define __NR_\\([a-z0-9_]*\\) \\([0-9][0-9]*\\)$$/\\t[\\2] = \"\\1\",/p' | sort -u;" +
+          " awk '/^#define __NR_[a-z0-9_]+ [0-9]+$$/ { nr = $$3 + 0; if (!seen[nr]++) { sub(/^__NR_/, \"\", $$2); printf \"\\t[%d] = \\\"%s\\\",\\n\", nr, $$2 } }' | sort -t[ -k2,2n;" +
           " echo '};' ) > $@",
 )
 

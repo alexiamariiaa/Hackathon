@@ -165,7 +165,8 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
                     continue
                 y = ymap(v)
                 x = x0 + gw * 0.1 + si * bw
-                b.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw - 2:.1f}" '
+                # Prevenim lățimi SVG negative când există multe bare înguste.
+                b.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(0.5, bw - 2):.1f}" '
                          f'height="{T + ph - y:.1f}" fill="{COLORS[si % 6]}"/>'
                          f'<text x="{x + bw / 2 - 1:.1f}" y="{y - 3:.1f}" '
                          f'text-anchor="middle" font-size="10">{v:.3g}</text>')
@@ -294,7 +295,8 @@ def main():
                     for s in scen]], "microseconds")
     ov = os.path.join(edir, "overhead.json")
     if os.path.exists(ov):
-        o = json.load(open(ov))
+        with open(ov) as f:
+            o = json.load(f)
         bar_chart(os.path.join(out, "overhead.svg"),
                   "Cost per system call, dd bs=1 syscall storm",
                   ["bare", "eBPF observer", "strace -c"], ["ns / syscall"],

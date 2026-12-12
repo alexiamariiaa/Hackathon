@@ -51,25 +51,35 @@ log=$root/results/$workload-$ipc-$role${RESULT_SUFFIX:-}.log
 mkdir -p "$root/results"
 
 pids=()
+observer_pid=
 cleanup() {
-	kill "${pids[@]}" 2>/dev/null || true
-	# Un proces oprit trebuie reluat pentru a primi SIGTERM.
-	kill -CONT "${pids[@]}" 2>/dev/null || true
+	if [ ${#pids[@]} -gt 0 ]; then
+		kill "${pids[@]}" 2>/dev/null || true
+		# Un proces oprit trebuie reluat pentru a primi SIGTERM.
+		kill -CONT "${pids[@]}" 2>/dev/null || true
+	fi
+	# Observerul rulează cu sudo (root), deci trebuie oprit tot prin sudo.
+	if [ -n "${observer_pid:-}" ]; then
+		$sudo kill "$observer_pid" 2>/dev/null || true
+	fi
 	wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
-# taskset păstrează PID-ul la exec.
-pin() {
-	if [ -n "${1:-}" ]; then
-		echo taskset -c "$1"
+# Folosim un array pentru taskset ca să evităm word-splitting și globbing.
+run_pinned() {
+	local cpu=$1
+	shift
+	if [ -n "$cpu" ]; then
+		taskset -c "$cpu" "$@"
+	else
+		"$@"
 	fi
 }
 
 # Procesul va continua cu exec după atașarea sondelor.
 start_stopped() {
-	# shellcheck disable=SC2046
-	$(pin "${2:-}") bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
+	run_pinned "${2:-}" bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
 }
 
 # Reluăm ținta doar după confirmarea că sondele sunt active.
@@ -88,12 +98,11 @@ observe_and_resume() {
 	fi
 	: >"$log"
 	# -s ține noul executabil oprit până se atașează uprobe.
-	local -a extra
+	local -a extra=()
 	read -r -a extra <<<"${OBSERVER_ARGS:-}"
 	$sudo "$bin/observer/observer" -s "${extra[@]}" "$target" \
 		>"$out" 2>"$log" &
 	observer_pid=$!
-	pids+=("$observer_pid")
 	for i in $(seq 500); do
 		grep -q "^Watching PID " "$log" && break
 		kill -0 "$observer_pid" 2>/dev/null || break
@@ -121,13 +130,11 @@ if [ "$role" = producer ]; then
 	pids+=("$producer")
 	observe_and_resume "$producer"
 	sleep 0.5
-	# shellcheck disable=SC2046
-	$(pin "$cpu_c") "$consumer_bin" >/dev/null &
+	run_pinned "$cpu_c" "$consumer_bin" >/dev/null &
 	consumer=$!
 	pids+=("$consumer")
 else
-	# shellcheck disable=SC2046
-	$(pin "$cpu_p") "$producer_bin" >/dev/null &
+	run_pinned "$cpu_p" "$producer_bin" >/dev/null &
 	producer=$!
 	pids+=("$producer")
 	sleep 0.5
@@ -148,12 +155,20 @@ while kill -0 "$consumer" 2>/dev/null || kill -0 "$producer" 2>/dev/null; do
 	fi
 	sleep 0.2
 done
-# Așteptăm ultimul eșantion chiar și când intervalul depășește o secundă.
+# Așteptăm mereu închiderea observerului înainte de a verifica codurile de retur,
+# ca să nu abandonăm ultimul eșantion dacă unul dintre procese a ieșit cu eroare.
+prod_rc=0
+cons_rc=0
 if [ "$timed_out" = 0 ]; then
-	wait "$producer"
-	wait "$consumer"
+	wait "$producer" || prod_rc=$?
+	wait "$consumer" || cons_rc=$?
 fi
 wait "$observer_pid"
+observer_pid=
+if [ "$timed_out" = 0 ] && { [ "$prod_rc" -ne 0 ] || [ "$cons_rc" -ne 0 ]; }; then
+	echo "Workload-ul a ieșit cu eroare (producer=$prod_rc, consumer=$cons_rc)" >&2
+	exit 1
+fi
 test -s "$out"
 
 echo "Observer output: $out ($(wc -l <"$out") records)"

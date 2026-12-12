@@ -11,8 +11,12 @@ for w in market-data cpu-intensive io-intensive; do
 			# Limităm cazul SHM în care mutexul poate bloca producătorul.
 			[ "$w-$i" = cpu-intensive-shm ] && t=${SHM_TIMEOUT:-30}
 			echo "== $w $i $r (timeout ${t}s)"
-			TIMEOUT=$t ./run.sh "$w" "$i" "$r" 2>&1 |
-				grep -E 'Observer output|Timeout'
+			# Capturăm ieșirea pentru a afișa eroarea completă dacă run.sh eșuează.
+			if ! out=$(TIMEOUT=$t ./run.sh "$w" "$i" "$r" 2>&1); then
+				echo "$out" >&2
+				exit 1
+			fi
+			printf '%s\n' "$out" | grep -E 'Observer output|Timeout' || true
 		done
 	done
 done

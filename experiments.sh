@@ -19,6 +19,7 @@ elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", b - a }'; }
 median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
 
 hogs=()
+opid=
 stop_hogs() {
 	[ ${#hogs[@]} -eq 0 ] || kill "${hogs[@]}" 2>/dev/null || true
 	hogs=()
@@ -28,6 +29,10 @@ cleanup() {
 	if [ -n "${pid:-}" ]; then
 		kill "$pid" 2>/dev/null || true
 		kill -CONT "$pid" 2>/dev/null || true
+	fi
+	# Oprim și observerul pornit cu sudo dacă scriptul este întrerupt.
+	if [ -n "${opid:-}" ]; then
+		$sudo kill "$opid" 2>/dev/null || true
 	fi
 }
 trap cleanup EXIT
@@ -46,10 +51,19 @@ N=${N:-400000}
 storm=(dd if=/dev/zero of=/dev/null bs=1 count="$N" status=none)
 echo "== overhead: ${storm[*]} (2*$N syscalls)"
 
+# Folosim același wrapper SIGSTOP/SIGCONT și pentru martor, pentru o comparație echitabilă.
 bare=()
 for _ in 1 2 3; do
-	s=$(now); "${storm[@]}"; e=$(now)
+	bash -c 'kill -STOP $$; exec "$0" "$@"' "${storm[@]}" &
+	pid=$!
+	for _ in $(seq 200); do
+		[ "$(ps -o stat= -p "$pid" 2>/dev/null | cut -c1)" = T ] && break
+		sleep 0.01
+	done
+	[ "$(ps -o stat= -p "$pid" 2>/dev/null | cut -c1)" = T ] || exit 1
+	s=$(now); kill -CONT "$pid"; wait "$pid"; e=$(now)
 	bare+=("$(elapsed "$s" "$e")")
+	pid=
 done
 
 ebpf=()
@@ -57,10 +71,10 @@ for k in 1 2 3; do
 	bash -c 'kill -STOP $$; exec "$0" "$@"' "${storm[@]}" &
 	pid=$!
 	for _ in $(seq 200); do
-		[ "$(ps -o stat= -p "$pid" | cut -c1)" = T ] && break
+		[ "$(ps -o stat= -p "$pid" 2>/dev/null | cut -c1)" = T ] && break
 		sleep 0.01
 	done
-	[ "$(ps -o stat= -p "$pid" | cut -c1)" = T ] || exit 1
+	[ "$(ps -o stat= -p "$pid" 2>/dev/null | cut -c1)" = T ] || exit 1
 	log=$exp/overhead-observer.log
 	: >"$log"
 	$sudo "$obs" "$pid" >"$exp/overhead-observer-$k.json" 2>"$log" &
@@ -75,6 +89,7 @@ for k in 1 2 3; do
 	ebpf+=("$(elapsed "$s" "$e")")
 	pid=
 	wait "$opid"
+	opid=
 done
 
 # Pentru strace micșorăm lotul și normalizăm timpii la numărul de apeluri.
@@ -102,11 +117,16 @@ awk -v n=$((2 * N)) -v sn=$((2 * SN)) -v b="$b" -v o="$o" -v t="$t" 'BEGIN {
 
 # Comparăm nuclee separate, același nucleu și încărcare suplimentară.
 run() { # name workload ipc [env...]
-	local name=$1 w=$2 i=$3
+	local name=$1 w=$2 i=$3 out
 	shift 3
 	echo "== $name: $w $i $*"
-	env "$@" OBSERVER_ARGS="-a 10000" RESULT_SUFFIX="-$name" TIMEOUT=180 \
-		./run.sh "$w" "$i" consumer 2>&1 | grep -E 'Observer output|Timeout'
+	# Păstrăm mesajul complet de eroare dacă run.sh eșuează.
+	if ! out=$(env "$@" OBSERVER_ARGS="-a 10000" RESULT_SUFFIX="-$name" TIMEOUT=180 \
+		./run.sh "$w" "$i" consumer 2>&1); then
+		echo "$out" >&2
+		exit 1
+	fi
+	printf '%s\n' "$out" | grep -E 'Observer output|Timeout' || true
 	mv "results/$w-$i-consumer-$name.json" "$exp/"
 	rm -f "results/$w-$i-consumer-$name.log"
 }

@@ -79,15 +79,31 @@ static void print_resources(pid_t pid)
 			read_errors++;
 			continue;
 		}
-		for (i = 0; i < 4096; i++)
-			if (!io_cache[i].key.tgid || !memcmp(&k, &io_cache[i].key, sizeof(k)))
+		/* Căutăm cheia în tot vectorul io_cache ca să găsim valoarea ei anterioară.
+		 * Nu ne oprim la primul slot gol (tgid == 0), pentru că dacă alt PID a ieșit
+		 * și și-a golit slotul 0, cheia PID-ului curent ar putea fi mai departe (ex. slotul 1).
+		 * Reținem primul slot gol în `slot` doar ca rezervă, în caz că cheia e chiar nouă. */
+		int slot = -1;
+
+		for (i = 0; i < 4096; i++) {
+			if (!io_cache[i].key.tgid) {
+				/* Am găsit un loc liber; îl ținem minte doar dacă nu am găsit deja altul. */
+				if (slot < 0)
+					slot = (int)i;
+			} else if (!memcmp(&k, &io_cache[i].key, sizeof(k))) {
+				/* Am găsit exact cheia căutată -> ne oprim imediat și folosim slotul ei! */
+				slot = (int)i;
 				break;
-		if (i == 4096) {
+			}
+		}
+		if (slot < 0) {
+			/* Cache-ul de 4096 intrări e complet plin. */
 			read_errors++;
 			continue;
 		}
-		io_cache[i].key = k;
-		p = &io_cache[i].prev;
+		/* Salvăm cheia în slot (dacă e nouă, prev este deja 0) și luăm pointer la totalul anterior. */
+		io_cache[slot].key = k;
+		p = &io_cache[slot].prev;
 		if (!memcmp(&v, p, sizeof(v)))
 			continue;
 		fprintf(out, "%s{\"type\":\"%s\",\"fd\":%u,\"dev\":%u,\"inode\":%llu,"
@@ -104,12 +120,32 @@ static void print_resources(pid_t pid)
 
 static void release_resources(pid_t pid)
 {
+	int fd = bpf_map__fd(skel->maps.resources);
+	struct resource_key del[256];
+	int n;
+
+	/* 1. Golim din cache-ul local (user-space) toate intrările care aparțineau acestui PID. */
 	for (int i = 0; i < 4096; i++) {
-		if (io_cache[i].key.tgid != (__u32)pid)
-			continue;
-		bpf_map_delete_elem(bpf_map__fd(skel->maps.resources), &io_cache[i].key);
-		memset(&io_cache[i], 0, sizeof(io_cache[i]));
+		if (io_cache[i].key.tgid == (__u32)pid)
+			memset(&io_cache[i], 0, sizeof(io_cache[i]));
 	}
+	/* 2. Parcurgem direct harta BPF `resources` din kernel și ștergem în loturi de câte 256
+	 * toate cheile acestui PID (inclusiv dacă procesul a murit înainte să fie citit în io_cache).
+	 * Adunăm cheile într-un vector înainte să le ștergem ca să nu stricăm iteratorul hărții. */
+	do {
+		struct resource_key k, next, *prev = NULL;
+
+		n = 0;
+		while (n < 256 && !bpf_map_get_next_key(fd, prev, &next)) {
+			k = next;
+			prev = &k;
+			if (k.tgid == (__u32)pid)
+				del[n++] = k;
+		}
+		for (int i = 0; i < n; i++)
+			bpf_map_delete_elem(fd, &del[i]);
+	} while (n == 256);
+	/* 3. Ștergem și lista cu cele mai lente apeluri ale acestui PID. */
 	bpf_map_delete_elem(bpf_map__fd(skel->maps.slowest), &pid);
 }
 

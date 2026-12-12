@@ -33,6 +33,13 @@ def validate(path):
             continue
         assert obj["syscall_latency_us"]["count"] == n, loc
         assert obj["messages"] == obj["e2e_latency_us"]["count"], loc
+        # Verificăm monotonia percentilelor și consistența contoarelor derivate.
+        for key in ("syscall_latency_us", "e2e_latency_us"):
+            d = obj[key]
+            assert d["p50"] <= d["p95"] <= d["p99"] <= d["p999"], (loc, key)
+        assert obj["rss_bytes"] is None or obj["rss_bytes"] >= 0, loc
+        assert obj["minor_page_faults"] + obj["major_page_faults"] == obj["page_faults"], loc
+        assert obj["context_switches"] == obj["voluntary_switches"] + obj["involuntary_switches"], loc
         assert obj["cpu_time_ms"] >= prev.get(obj["pid"], 0), loc
         prev[obj["pid"]] = obj["cpu_time_ms"]
         assert abs(obj["off_cpu_time_ms"] - obj["off_cpu_blocked_ms"] - obj["runnable_delay_ms"]) < .002, loc
@@ -78,6 +85,14 @@ def command(*args):
     return ([] if os.getuid() == 0 else ["sudo", "-n"]) + [str(OBS), *map(str, args)]
 
 
+def send_observer_signal(proc, sig=signal.SIGTERM):
+    # Observerul rulează sub sudo (root); un user normal primește PermissionError la proc.send_signal().
+    if os.getuid() == 0:
+        proc.send_signal(sig)
+    else:
+        sp.run(["sudo", "-n", "kill", f"-{int(sig)}", str(proc.pid)], check=False)
+
+
 def wait_ready(proc, log):
     # Citim un fișier separat ca să nu blocăm testul în readline().
     until = time.monotonic() + 10
@@ -109,22 +124,59 @@ time.sleep(.45)
 """
 
 
+# Test multi-thread pentru a verifica thread_start/thread_exit și curățarea hărții threads.
+THREADS = """
+import threading, time
+def worker():
+    time.sleep(.05)
+ts = [threading.Thread(target=worker) for _ in range(3)]
+for t in ts: t.start()
+for t in ts: t.join()
+time.sleep(.25)
+"""
+
+# Test multi-PID în care copilul iese înaintea părintelui (verifică io_cache și release_resources).
+CHILD_EXITS_FIRST = """
+import os, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.write(w, b'a' * 16)
+    time.sleep(.15)
+    os._exit(0)
+os.read(r, 16)
+os.waitpid(child, 0)
+time.sleep(.2)
+os.write(w, b'b' * 8)
+os.read(r, 8)
+time.sleep(.25)
+"""
+
+
 def live_tests(folder):
     folder.mkdir(exist_ok=True, parents=True)
-    for args in (["-i", "nan"], ["-d", "inf"], ["-t", "-2"], ["-a", "-1"]):
+    # Includem și 1e-400 (underflow ERANGE) ca să verificăm că nu devine durată infinită.
+    for args in (["-i", "nan"], ["-d", "inf"], ["-d", "1e-400"], ["-t", "-2"], ["-a", "-1"]):
         p = sp.run(command(*args, os.getpid()), capture_output=True, timeout=5)
         assert p.returncode and b"Usage" in p.stderr, args
     with tempfile.TemporaryDirectory() as tmp:
+        # Verificăm respingerea fișierului identic pentru -o și -l.
+        same = Path(tmp) / "same.json"
+        p = sp.run(command("-o", same, "-l", same, os.getpid()), capture_output=True, timeout=5)
+        assert p.returncode != 0, "same output/log must fail"
+
         log = Path(tmp) / "observer.log"
-        for name, args in [
-            ("basic", ["-b", "-s", "-a", "1"]),
-            ("follow", ["-f", "-a", "1000", "-i", ".1", "-t", "3"]),
-            ("duration", ["-i", "3", "-d", ".18"]),
-            ("signal", ["-i", "3"]),
+        for name, args, script in [
+            ("basic", ["-b", "-s", "-a", "1"], PING),
+            ("follow", ["-f", "-a", "1000", "-i", ".1", "-t", "3"], PING),
+            ("duration", ["-i", "3", "-d", ".18"], PING),
+            ("signal", ["-i", "3"], PING),
+            ("threads", ["-b", "-f", "-i", ".1"], THREADS),
+            ("io_reuse", ["-f", "-i", ".1"], CHILD_EXITS_FIRST),
         ]:
             # Pornim numai propriul proces de test și îl eliberăm după atașare.
-            output = folder / "wakes.json" if name == "follow" else Path(tmp) / "out.json"
-            target = sp.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()\n" + PING],
+            output = folder / "wakes.json" if name == "follow" else Path(tmp) / f"{name}.json"
+            target = sp.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()\n" + script],
                               stdin=sp.PIPE)
             observer = None
             try:
@@ -135,11 +187,11 @@ def live_tests(folder):
                     target.stdin.flush()
                     if name == "signal":
                         time.sleep(.12)
-                        observer.send_signal(signal.SIGTERM)
+                        send_observer_signal(observer, signal.SIGTERM)
                     assert observer.wait(timeout=6) == 0, log.read_text()
                     assert target.wait(timeout=4) == 0
                 rows = validate(output)
-                if name == "basic":
+                if name in ("basic", "threads"):
                     assert all(set(r) == BASIC for r in rows)
                     assert len(rows) == len(output.read_text().splitlines())
                 elif name == "follow":
@@ -148,14 +200,22 @@ def live_tests(folder):
                     assert any(v["type"] == "pipe" for r in rows for v in r["io_by_resource"])
                     assert all(len(r["slowest_calls"]) <= 3 for r in rows)
                     assert all(r["off_cpu_time_ms"] <= r["interval_s"] * 1000 + 5 for r in rows)
+                elif name == "io_reuse":
+                    # După ieșirea copilului, I/O-ul pe resurse al părintelui nu trebuie dublat.
+                    parent_rows = [r for r in rows if r["pid"] == target.pid]
+                    pipe_reads = sum(v["read_bytes"] for r in parent_rows
+                                     for v in r["io_by_resource"] if v["type"] == "pipe")
+                    assert pipe_reads == 24, f"expected 24 pipe bytes, got {pipe_reads}"
                 else:
                     assert len(rows) == 1 and rows[0]["partial"] and rows[0]["interval_s"] < 2
                 print(name, "OK")
             finally:
-                for p in (observer, target):
-                    if p and p.poll() is None:
-                        p.terminate()
-                        p.wait(timeout=4)
+                if observer and observer.poll() is None:
+                    send_observer_signal(observer, signal.SIGTERM)
+                    observer.wait(timeout=4)
+                if target and target.poll() is None:
+                    target.terminate()
+                    target.wait(timeout=4)
 
 
 if __name__ == "__main__":

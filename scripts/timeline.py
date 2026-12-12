@@ -72,7 +72,8 @@ def graph(path, edges):
                 h[upper] += count
         hist = sorted(h.items())
         n = sum(h.values())
-        mean = sum(e["mean_us"] * e["count"] for e in group) / n
+        # Protejăm împărțirea la zero dacă o muchie nu are observații în histogramă.
+        mean = sum(e["mean_us"] * e["count"] for e in group) / n if n else 0.0
         migrations = sum(e["migrations"] for e in group)
         y = 133 + i * 110
         for x, pid in [(32, src), (838, dst)]:
