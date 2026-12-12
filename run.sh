@@ -66,14 +66,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Folosim un array pentru taskset ca să evităm word-splitting și globbing.
+# Rulează comanda, opțional fixată pe un nucleu. Se apelează doar în fundal, cu &:
+# exec înlocuiește subshell-ul, deci $! este chiar PID-ul workload-ului.
 run_pinned() {
 	local cpu=$1
 	shift
 	if [ -n "$cpu" ]; then
-		taskset -c "$cpu" "$@"
+		exec taskset -c "$cpu" "$@"
 	else
-		"$@"
+		exec "$@"
 	fi
 }
 
