@@ -27,16 +27,16 @@ def timeline(path, pid, rows):
     # Use actual monotonic interval durations; vertical axes are scaled independently.
     width, left = 770, 230
     seconds = sum(r["interval_s"] for r in rows) or 1
-    body = [label(32, 39, "Cronologia procesului", 24, bold=700),
-            label(32, 66, f"{path.stem}   /   PID {pid}   /   {len(rows)} intervale", 14, MUTED)]
+    body = [label(32, 39, "Process Timeline", 24, bold=700),
+            label(32, 66, f"{path.stem}   /   PID {pid}   /   {len(rows)} intervals", 14, MUTED)]
     specs = [
         ("CPU", "%", lambda r: r["cpu_percent"], "#1966aa"),
-        ("Așteptare CPU", "ms", lambda r: r["runnable_delay_ms"], "#c06312"),
-        ("Timp blocat", "ms", lambda r: r["off_cpu_blocked_ms"], "#8852ad"),
-        ("Debit", "mesaje/s", lambda r: r["messages_per_sec"], "#087665"),
-        ("p99 estimat", "ms", lambda r: r["e2e_latency_us"]["p99"] / 1000, "#006a87"),
-        ("Defecte de pagină", "nr.", lambda r: r["page_faults"], "#667a31"),
-        ("Apeluri lente", "nr.", lambda r: r["_alerts"], "#b43748"),
+        ("Runq Wait", "ms", lambda r: r["runnable_delay_ms"], "#c06312"),
+        ("Blocked Time", "ms", lambda r: r["off_cpu_blocked_ms"], "#8852ad"),
+        ("Throughput", "msgs/s", lambda r: r["messages_per_sec"], "#087665"),
+        ("Est. p99", "ms", lambda r: r["e2e_latency_us"]["p99"] / 1000, "#006a87"),
+        ("Page Faults", "count", lambda r: r["page_faults"], "#667a31"),
+        ("Slow Calls", "count", lambda r: r["_alerts"], "#b43748"),
     ]
     for j in range(6):
         x = left + j * width / 5
@@ -47,7 +47,7 @@ def timeline(path, pid, rows):
         high = max(vals)
         bottom = 159 + i * 86
         body += [label(32, bottom - 31, name, 15, bold=600),
-                 label(32, bottom - 9, f"max. {high:,.2f} {unit}", 12, MUTED),
+                 label(32, bottom - 9, f"max {high:,.2f} {unit}", 12, MUTED),
                  f'<path d="M{left} {bottom}h{width}" stroke="#cdd8df"/>']
         elapsed = 0
         for row, v in zip(rows, vals):
@@ -57,14 +57,14 @@ def timeline(path, pid, rows):
             elapsed += row["interval_s"]
             body.append(f'<rect x="{x:.2f}" y="{bottom-h:.2f}" width="{max(.2, w-.5):.2f}" '
                         f'height="{h:.2f}" fill="{color}"><title>{elapsed:.3f} s · {v:g} {unit}</title></rect>')
-    body.append(label(32, 748, "Timp scurs de la atașare. Alertele sunt grupate după intervalul de primire.", 13, MUTED))
+    body.append(label(32, 748, "Elapsed time since attach. Alerts are grouped by interval received.", 13, MUTED))
     save(path.with_name(f"{path.stem}-{pid}-timeline.svg"), 772, body)
 
 
 def graph(path, edges, names):
     # Merge histograms across intervals before estimating full-run percentiles.
-    body = [label(32, 40, "Treziri între procese", 24, bold=700),
-            label(32, 67, "Sursa trezirii → procesul programat pe CPU. Întârzierile sunt în µs.", 14, MUTED)]
+    body = [label(32, 40, "Cross-Process Wakeups", 24, bold=700),
+            label(32, 67, "Waker → process scheduled on CPU. Wakeup latencies in µs.", 14, MUTED)]
     for i, ((src, dst), group) in enumerate(sorted(edges.items())):
         h = Counter()
         for edge in group:
@@ -83,8 +83,10 @@ def graph(path, edges, names):
                 body.append(label(x + 85, y + 16, f"PID {pid}", 12, MUTED, "middle"))
             else:
                 body.append(label(x + 85, y + 6, f"PID {pid}", 16, INK, "middle", 700))
+        wake_word = "wakeup" if n == 1 else "wakeups"
+        mig_word = "migration" if migrations == 1 else "migrations"
         body += [f'<path d="M218 {y}H818m-10 -6 10 6 -10 6" fill="none" stroke="#087665" stroke-width="2.5"/>',
-                 label(520, y - 12, f"{n} treziri   ·   {migrations} migrări   ·   medie {mean:.1f}", 15, INK, "middle", 600),
+                 label(520, y - 12, f"{n} {wake_word}   ·   {migrations} {mig_word}   ·   mean {mean:.1f}", 15, INK, "middle", 600),
                  label(520, y + 24, f"p95 ≈ {pct(hist, .95):.1f}   /   p99 ≈ {pct(hist, .99):.1f}", 14, MUTED, "middle")]
     save(path.with_name(path.stem + "-graph.svg"), 89 + 110 * len(edges), body)
 

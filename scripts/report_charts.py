@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Graficele din REPORT.md, desenate direct din capturi, fără pachete externe.
+"""Render the SVG charts for REPORT.md directly from saved captures, with no external dependencies.
 
-Utilizare: scripts/report_charts.py [director ieșire]   (implicit: results/charts)
-Citește artifacts/ și nu scrie acolo decât dacă directorul este cerut explicit.
+Usage: scripts/report_charts.py [output_dir]   (default: results/charts)
+Reads from artifacts/ and only writes there when explicitly requested as output_dir.
 """
 import json
 import math
@@ -14,7 +14,7 @@ from plot import esc, load, summarize
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "artifacts"
 INK, MUTED, GRID = "#191919", "#666666", "#e4e4e4"
-# Ordinea este verificată pentru daltonism. Duratele folosesc o singură nuanță, gradată.
+# Colorblind-safe categorical palette. Duration buckets use a single sequential ramp.
 BLUE, ORANGE, AQUA = SERIES = ["#257de0", "#f47230", "#00b894"]
 RAMP = ["#84b9f3", "#519ced", "#257de0", "#1757ac", "#0e3d7e"]
 IPC = ["shm", "unix", "net"]
@@ -27,7 +27,7 @@ def text(x, y, value, size=12, color=INK, anchor="start", bold=False):
 
 
 def hbar(x, y, w, h, color, title, rounded=True):
-    """Bară cu capătul dinspre valoare rotunjit și baza dreaptă."""
+    """Horizontal bar with a flat base and rounded value end."""
     w = max(w, 1)
     r = min(4, w / 2) if rounded else 0
     return (f'<path d="M{x:.1f} {y:.1f}h{w - r:.1f}q{r:.1f} 0 {r:.1f} {r:.1f}v{h - 2 * r:.1f}'
@@ -52,11 +52,11 @@ def save(path, height, title, subtitle, body):
 
 
 def number(v):
-    return f"{v:,.0f}".replace(",", ".") if v >= 100 else f"{v:.3g}".replace(".", ",")
+    return f"{v:,.0f}" if v >= 100 else f"{v:.3g}"
 
 
 def panels(path, title, subtitle, specs, left=92, row=30):
-    """Panouri alăturate, fiecare cu scara proprie. specs: (nume, [(etichetă, valoare)])."""
+    """Side-by-side panels, each with its own x-scale. specs: (title, [(label, value)])."""
     gap, rows = 26, max(len(r) for _, r in specs)
     width = (W - 40 - gap * (len(specs) - 1)) / len(specs)
     body = []
@@ -75,7 +75,7 @@ def panels(path, title, subtitle, specs, left=92, row=30):
 
 
 def shares(path, title, subtitle, rows, names, colors, label_min=7, light=()):
-    """Bare de 100%. rows: (etichetă, [valori])."""
+    """100% stacked horizontal bars. rows: (label, [values])."""
     left, right = 190, W - 24
     body = [legend(left, 74, names, colors)]
     for j, (label, values) in enumerate(rows):
@@ -114,7 +114,7 @@ def lines(path, title, subtitle, series, unit):
         body += [f'<path d="{path_d}" fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="round">'
                  f'<title>{esc(name)}</title></path>',
                  f'<circle cx="{px:.1f}" cy="{py:.1f}" r="5" fill="{color}" stroke="#ffffff" stroke-width="2"/>']
-    # Etichetăm doar capătul seriei care iese în evidență.
+    # Label only the standout endpoint to keep the right margin uncluttered.
     name, pts = max(series, key=lambda s: s[1][-1][1])
     body.append(text(left + width * pts[-1][0] / end + 10, top + height - height * pts[-1][1] / high + 4,
                      f"{name}: {pts[-1][1]:.0f} {unit}", 12, bold=True))
@@ -122,7 +122,7 @@ def lines(path, title, subtitle, series, unit):
 
 
 def strip(path, title, subtitle, rows, unit):
-    """Fiecare punct este o rulare. Linia verticală este mediana."""
+    """Strip plot: each dot is one run; vertical tick marks the median."""
     left, width = 210, W - 210 - 80
     high = math.ceil(max(max(v) for _, v in rows) / 10) * 10
     body = []
@@ -137,7 +137,7 @@ def strip(path, title, subtitle, rows, unit):
                  f'<path d="M{left + width * med / high:.1f} {y - 10}v20" stroke="{INK}" stroke-width="2"/>']
         body += [f'<circle cx="{left + width * v / high:.1f}" cy="{y}" r="4.5" fill="{BLUE}" fill-opacity=".75" '
                  f'stroke="#ffffff" stroke-width="1"><title>{esc(f"{label}: {v:.2f} {unit}")}</title></circle>' for v in values]
-        body.append(text(W - 20, y + 4, f"{med:.1f}".replace(".", ","), 12, anchor="end"))
+        body.append(text(W - 20, y + 4, f"{med:.1f}", 12, anchor="end"))
     save(path, 98 + len(rows) * 27, title, subtitle, body)
 
 
@@ -148,19 +148,19 @@ def main():
     total = {k: summarize(v) for k, v in runs.items()}
     work = ["market-data", "cpu-intensive", "io-intensive"]
 
-    panels(out / "syscalls.svg", "Apeluri de sistem făcute de consumer",
-           "Seria verificată. Fiecare panou are scara lui.",
+    panels(out / "syscalls.svg", "Consumer Syscall Counts by IPC Mechanism",
+           "Verified dataset. Each workload panel uses its own x-axis scale.",
            [(w, [(i, total[f"{w}-{i}-consumer"]["syscalls"]) for i in IPC]) for w in work], left=40)
-    shares(out / "durations.svg", "Cât durează apelurile consumerului",
-           "Procent din numărul de apeluri, seria verificată.",
+    shares(out / "durations.svg", "Consumer Syscall Duration Distribution",
+           "Share of total syscalls per latency bucket (verified dataset).",
            [(f"{w} {i}", total[f"{w}-{i}-consumer"]["hist"]) for w in work for i in IPC],
-           ["sub 10 µs", "10–100 µs", "0,1–1 ms", "1–10 ms", "peste 10 ms"], RAMP, light=(0, 1))
-    shares(out / "time_split.svg", "Unde se duce timpul",
-           "Procent din timpul contabilizat al procesului. market-data lipsește: rulează doar câteva milisecunde.",
+           ["<10 µs", "10–100 µs", "0.1–1 ms", "1–10 ms", "≥10 ms"], RAMP, light=(0, 1))
+    shares(out / "time_split.svg", "Process Time Breakdown",
+           "Share of accounted process time. market-data omitted (runs for only a few milliseconds).",
            [(f"{w} {i} {'consumer' if r == 'consumer' else 'producer'}",
              [total[f"{w}-{i}-{r}"][k] for k in ("cpu_ms", "blocked_ms", "runq_ms")])
             for w in work[1:] for r in ("consumer", "producer") for i in IPC],
-           ["pe CPU", "blocat", "gata, dar fără CPU"], SERIES, light=(1, 2))
+           ["on CPU", "blocked", "runnable (runq wait)"], SERIES, light=(1, 2))
 
     series = []
     for i in IPC:
@@ -170,34 +170,39 @@ def main():
             if s["messages"]:
                 pts.append((elapsed, s["e2e_latency_us"]["p50"] / 1e6))
         series.append((i, pts))
-    lines(out / "queue.svg", "io-intensive: vechimea unui mesaj când este procesat",
-          "Mediana pe fiecare secundă. Treptele vin din clasele histogramei, care se dublează.", series, "s")
+    lines(out / "queue.svg", "io-intensive: Message Age at Processing Time",
+          "Per-second median end-to-end latency. Steps reflect power-of-2 histogram buckets.", series, "s")
 
     exp = {n: {p.stem.rsplit("-", 1)[1]: summarize(load(p)[0]) for p in
                (DATA / "initial/experiments").glob(f"{n}-unix-consumer-*.json")} for n in work[:2]}
-    names = [("split", "CPU separat"), ("samecpu", "același CPU"), ("hogs", "2 intruși")]
-    panels(out / "placement.svg", "Ce se întâmplă când consumerul împarte procesorul",
-           "Consumer UNIX fixat pe CPU 1. „Intrușii” sunt bucle infinite pe același CPU.",
-           [("cpu-intensive: ms la coadă", [(n, exp["cpu-intensive"][k]["runq_ms"]) for k, n in names]),
-            ("market-data: p99 al latenței, ms", [(n, exp["market-data"][k]["e2e_p99"] / 1000) for k, n in names])])
+    names = [("split", "separate CPU"), ("samecpu", "same CPU"), ("hogs", "2 CPU hogs")]
+    panels(out / "placement.svg", "Effect of CPU Sharing on the Consumer",
+           "UNIX consumer pinned to CPU 1. 'CPU hogs' are infinite loops pinned to the same core.",
+           [("cpu-intensive: runq wait (ms)", [(n, exp["cpu-intensive"][k]["runq_ms"]) for k, n in names]),
+            ("market-data: p99 latency (ms)", [(n, exp["market-data"][k]["e2e_p99"] / 1000) for k, n in names])])
 
     profiles = json.loads((DATA / "bonus/profiles.json").read_text())
-    label = {"bare": "fără observer", "basic": "doar TODO 1–6", "sched": "+ planificare", "memory": "+ memorie",
-             "io": "+ I/O și top", "app": "+ uprobe și -s", "alerts": "+ alerte", "block": "+ disc"}
-    strip(out / "profiles.svg", "Timpul consumerului market-data pentru 100 de mesaje",
-          "Cinci rulări pe profil, în VM. Linia verticală și cifra din dreapta sunt mediana.",
+    label = {"bare": "no observer", "basic": "TODO 1–6 only", "sched": "+ scheduling", "memory": "+ memory",
+             "io": "+ I/O & top calls", "app": "+ uprobe & -s", "alerts": "+ alerts", "block": "+ block I/O"}
+    strip(out / "profiles.svg", "market-data Consumer Runtime (100 Messages)",
+          "Five runs per profile in the VM. Vertical tick and right-hand number show the median.",
           [(label[k], [r["ms"] for r in v["runs"]]) for k, v in profiles.items()], "ms")
 
     cost = json.loads((DATA / "bonus/extensions-cost.json").read_text())["ns_per_syscall"]
-    panels(out / "extensions_cost.svg", "Costul extensiilor finale, pe syscall",
-           "dd cu 800.000 de apeluri, mediana din 3 rulări, în ns. Calculator cu 12 CPU-uri.",
-           [("ns pe syscall", [(k, sorted(v)[1]) for k, v in cost.items()])], left=190, row=27)
+    cost_label = {
+        "fără observer": "no observer",
+        "înainte de extensii": "before extensions",
+        "cu extensiile implicite": "default extensions",
+    }
+    panels(out / "extensions_cost.svg", "Per-Syscall Cost of Bonus Extensions",
+           "dd with 800,000 syscalls, median of 3 runs (ns). Measured on a 12-CPU host.",
+           [("ns per syscall", [(cost_label.get(k, k), sorted(v)[1]) for k, v in cost.items()])], left=190, row=27)
 
     probes = [json.loads(line) for line in (DATA / "bonus/insight-examples.json").read_text().splitlines()]
     probes = max((p for p in probes if p["event"] == "probe_cost"), key=lambda p: p["total_ms"])["probes"]
-    panels(out / "probe_cost.svg", "Timpul petrecut în fiecare sondă, măsurat cu --probe-cost",
-           "Consumer io-intensive UNIX, 10.000 de mesaje. Primele opt sonde, în ms.",
-           [("ms în total", [(p["name"], p["total_ms"]) for p in probes[:8]])], left=190, row=27)
+    panels(out / "probe_cost.svg", "Kernel Time Spent per eBPF Probe (--probe-cost)",
+           "io-intensive UNIX consumer, 10,000 messages. Top eight probes, total ms.",
+           [("total ms", [(p["name"], p["total_ms"]) for p in probes[:8]])], left=190, row=27)
     print("\n".join(sorted(str(p) for p in out.glob("*.svg"))))
 
 
