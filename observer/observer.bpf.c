@@ -256,6 +256,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 {
 	__u32 tgid = pid_tgid >> 32, tid = (__u32)pid_tgid;
 	struct sc_key key;
+	__u64 usual = 0;
+	bool slow;
 	struct ext_stats *e = get_ext(tgid);
 	struct sc_val *v;
 	struct tstate *t;
@@ -299,6 +301,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	if (!v)
 		count_failure();
 	if (v) {
+		if (adaptive_ratio)
+			usual = check_unusual(v, duration);
 		__sync_fetch_and_add(&v->count, 1);
 		__sync_fetch_and_add(&v->total_ns, duration);
 		if (ret < 0)
@@ -332,7 +336,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	}
 
 	/* Alertele conțin doar diferențele apărute în apelul curent. */
-	if (!alert_ns || duration < alert_ns)
+	slow = alert_ns && duration >= alert_ns;
+	if (!slow && !usual)
 		return;
 	t = bpf_map_lookup_elem(&threads, &tid);
 	ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
@@ -348,6 +353,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	ev->ts = bpf_ktime_get_ns();
 	ev->ret = ret;
 	ev->dur_ns = duration;
+	ev->adaptive = !slow;
+	ev->usual_ns = usual;
 	if (t) {
 		ev->blocked_ns = t->blocked_ns - t->snap_blocked_ns;
 		ev->runq_ns = t->runq_ns - t->snap_runq_ns;
@@ -432,6 +439,8 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 
 	if (basic_only)
 		return 0;
+	trace(TR_SYSCALL, pid_tgid >> 32, (__u32)pid_tgid, (__u32)ctx->id,
+	      now - duration, now, ctx->ret, NULL);
 	account_syscall_ext(pid_tgid, (__u32)ctx->id, ctx->ret, duration,
 			    true);
 	return 0;
@@ -468,10 +477,13 @@ static __always_inline void emit_lifecycle(__u32 type, __u32 tgid, __u32 tid)
 
 /* Închidem felia de CPU și mutăm originea la momentul curent. */
 static __always_inline void commit_cpu(struct ext_stats *e, struct tstate *t,
-				       __u64 now)
+				       __u32 tid, __u64 now)
 {
-	if (t->on_cpu && now > t->on_ts)
+	if (t->on_cpu && now > t->on_ts) {
 		e->cpu_ns += now - t->on_ts;
+		trace(TR_CPU, t->tgid, tid, bpf_get_smp_processor_id(), t->on_ts,
+		      now, 0, NULL);
+	}
 	t->on_ts = now;
 }
 
@@ -495,7 +507,7 @@ int on_thread_exit(void *ctx)
 	t = bpf_map_lookup_elem(&threads, &tid);
 	e = t ? bpf_map_lookup_elem(&ext, &tgid) : NULL;
 	if (e)
-		commit_cpu(e, t, bpf_ktime_get_ns());
+		commit_cpu(e, t, tid, bpf_ktime_get_ns());
 
 	if (!is_target(pid_tgid)) {
 		/* Alt fir a eliminat deja procesul din hartă. */
@@ -594,7 +606,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 		e = get_ext(ptgid);
 		t = get_tstate(ptid, ptgid, true, now);
 		if (e && t) {
-			commit_cpu(e, t, now);
+			commit_cpu(e, t, ptid, now);
 			t->on_cpu = 0;
 			t->off_ts = now;
 			if (preempt || prev_state == TASK_RUNNING_STATE) {
@@ -624,6 +636,11 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			if (t->off_kind == OFF_RUNNABLE && now > t->runnable_ts) {
 				__u64 d = now - t->runnable_ts;
 
+				if (t->woken)
+					trace(TR_BLOCKED, ntgid, ntid, 0, t->off_ts,
+					      t->runnable_ts, 0, NULL);
+				trace(TR_RUNNABLE, ntgid, ntid, 0, t->runnable_ts, now,
+				      0, NULL);
 				e->runq_ns += d;
 				/* Actualizare atomică: starea firului poate fi citită/scrisă de pe alt CPU la trezire/migrare. */
 				__sync_fetch_and_add(&t->runq_ns, d);
@@ -644,6 +661,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			} else if (t->off_kind == OFF_BLOCKED &&
 				   now > t->off_ts) {
 				/* Fără trezirea intermediară estimăm întregul timp ca blocat. */
+				trace(TR_BLOCKED, ntgid, ntid, 0, t->off_ts, now, 0, NULL);
 				e->off_blocked_ns += now - t->off_ts;
 				__sync_fetch_and_add(&t->blocked_ns, now - t->off_ts);
 			}
@@ -892,6 +910,17 @@ int BPF_UPROBE(on_map_set, void *map, const char *symbol, unsigned int price)
 	}
 	e->msgs++;
 	hist_add(e->e2e_log2, now - sent);
+	if (stale_ns && now - sent > stale_ns)
+		e->msgs_stale++;
+	if (track_symbols || tracing) {
+		struct symbol_key key = { .tgid = pid_tgid >> 32 };
+
+		bpf_probe_read_user_str(key.name, sizeof(key.name), symbol);
+		if (track_symbols)
+			record_symbol(&key, now - sent);
+		trace(TR_MESSAGE, key.tgid, (__u32)pid_tgid, 0, sent, now, price,
+		      key.name);
+	}
 	struct tstate *t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, now);
 
 	if (t) {

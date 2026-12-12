@@ -21,6 +21,10 @@
 
 #define SAMPLE_INTERVAL_SEC 1
 #define DEFAULT_TOP_N 5
+/* Un apel deschis de atâta timp este raportat ca blocat. */
+#define DEFAULT_STUCK_MS 5000
+/* Vârsta de la care un preț este considerat expirat. */
+#define DEFAULT_STALE_US 1000
 #define MAX_INTERVAL_SEC 86400.0
 #define MAX_DURATION_SEC 1e9
 /* Perioada în care repetăm SIGCONT după exec. */
@@ -119,6 +123,12 @@ struct options {
 	bool no_uprobe;
 	bool stop_on_exec;
 	int top_n;
+	__u64 stuck_ms;		/* Zero dezactivează. */
+	__u64 stale_us;		/* Zero dezactivează. */
+	__u32 adaptive;		/* De câte ori peste durata obișnuită. Zero dezactivează. */
+	bool symbols;
+	bool probe_cost;
+	const char *trace_path;
 };
 
 static struct options opt = {
@@ -126,6 +136,8 @@ static struct options opt = {
 	.interval = SAMPLE_INTERVAL_SEC,
 	.verbosity = 1,
 	.top_n = DEFAULT_TOP_N,
+	.stuck_ms = DEFAULT_STUCK_MS,
+	.stale_us = DEFAULT_STALE_US,
 };
 
 static FILE *out;
@@ -162,15 +174,29 @@ struct target {
 	bool done;
 	bool have_prev;
 	bool uprobe_tried;
+	bool alive, read_ok;	/* Starea și reușita citirii curente. */
 	/* Repetăm SIGCONT doar pentru o țintă oprită de noi la exec. */
 	__u64 release_until;
-	struct ext_stats prev;
+	struct ext_stats prev, cur;
 	struct sc_val prev_sc[MAX_SYSCALL_NR];
+	__u64 open_ns;	/* Cel mai vechi apel neterminat la ultima citire. */
+	__u32 open_nr;
 	struct bpf_link *uprobe, *retprobe;
 };
 
 static struct target targets[MAX_TARGETS];
 static int ntargets;
+
+static struct target *find_target(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < ntargets; i++)
+		if (targets[i].pid == pid)
+			return &targets[i];
+	return NULL;
+}
+
 static bool single_mode; /* Un singur PID, fără urmărirea copiilor. */
 
 static struct observer_bpf *skel;
@@ -502,6 +528,8 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	fprintf(out, "]");
 }
 
+#include "insight.h"
+
 struct live_row {
 	pid_t pid;
 	double cpu_pct;
@@ -516,6 +544,28 @@ static int nlive;
 static char live_alerts[5][256];
 static int nalerts;
 
+/*
+ * Citim totalurile tuturor țintelor înainte de harta threads. În ordinea inversă,
+ * o perioadă încheiată între cele două citiri ar fi numărată de două ori: o dată
+ * în total și o dată ca porțiune deschisă. Așa poate doar să lipsească temporar,
+ * iar eșantionul următor o recuperează.
+ */
+static void read_targets(void)
+{
+	int i;
+
+	for (i = 0; i < ntargets; i++) {
+		struct target *t = &targets[i];
+
+		memset(&t->cur, 0, sizeof(t->cur));
+		t->read_ok = skel->rodata->basic_only || !read_ext(t->pid, &t->cur);
+		if (!t->read_ok) {
+			read_errors++;
+			logmsg(1, "observer: cannot read stats for %d\n", t->pid);
+		}
+	}
+}
+
 static void sample_target(struct target *t, double wall_s, __u64 now,
 			  __u32 nthreads)
 {
@@ -525,12 +575,9 @@ static void sample_target(struct target *t, double wall_s, __u64 now,
 	double cpu_pct;
 	int b;
 
-	memset(&e, 0, sizeof(e));
-	if (!skel->rodata->basic_only && read_ext(t->pid, &e)) {
-		read_errors++;
-		logmsg(1, "observer: cannot read stats for %d\n", t->pid);
+	if (!t->read_ok)
 		return;
-	}
+	e = t->cur;
 	if (!opt.basic) {
 		add_pending(t->pid, now, &e, nthreads);
 		/* Hărțile se citesc separat. O comutare între citiri nu trebuie să dea delta negativă. */
@@ -618,10 +665,13 @@ static void sample_target(struct target *t, double wall_s, __u64 now,
 		print_pcts("page_fault_latency_us", d.fault_log2);
 		print_rss(t->pid);
 		fprintf(out, ",\"messages\":%llu,\"messages_per_sec\":%.1f"
-			     ",\"messages_invalid\":%llu",
+			     ",\"messages_invalid\":%llu,\"messages_stale\":%llu"
+			     ",\"stale_threshold_us\":%llu",
 			(unsigned long long)d.msgs,
 			wall_s > 0 ? d.msgs / wall_s : 0,
-			(unsigned long long)d.msgs_invalid);
+			(unsigned long long)d.msgs_invalid,
+			(unsigned long long)d.msgs_stale,
+			(unsigned long long)opt.stale_us);
 		print_pcts("e2e_latency_us", d.e2e_log2);
 		print_hist_us("e2e_latency_histogram_us", d.e2e_log2);
 	}
@@ -791,16 +841,6 @@ static void remove_done_targets(void)
 		kept++;
 	}
 	ntargets = kept;
-}
-
-static struct target *find_target(pid_t pid)
-{
-	int i;
-
-	for (i = 0; i < ntargets; i++)
-		if (targets[i].pid == pid)
-			return &targets[i];
-	return NULL;
 }
 
 static void warn_unfollowed(void)
@@ -994,6 +1034,7 @@ static int on_event(void *ctx, void *data, size_t size)
 			     ",\"runnable_us\":%.1f,\"on_cpu_us\":%.1f"
 			     ",\"preemptions\":%u,\"voluntary_switches\":%u"
 			     ",\"migrations\":%u,\"page_faults\":%u"
+			     ",\"trigger\":\"%s\",\"usual_us\":%.1f"
 			     ",\"verdict\":\"%s\"}\n",
 			(long long)time(NULL), e->tgid, e->tid, comm,
 			sc_name(e->sc_nr, nb, sizeof(nb)), (long long)e->ret,
@@ -1002,7 +1043,7 @@ static int on_event(void *ctx, void *data, size_t size)
 				(e->dur_ns - e->blocked_ns - e->runq_ns) / 1e3 :
 				0.0,
 			e->preemptions, e->voluntary, e->migrations, e->faults,
-			vb);
+			e->adaptive ? "adaptive" : "fixed", e->usual_ns / 1e3, vb);
 		if (opt.live) {
 			memmove(live_alerts[1], live_alerts[0],
 				sizeof(live_alerts[0]) * 4);
@@ -1082,6 +1123,15 @@ static int setup_bpf(pid_t first_pid, bool optional)
 	/* Semnalăm kernelului dacă sched_switch rulează, ca să evităm leak-uri în threads. */
 	skel->rodata->sched_active = !opt.basic;
 	skel->rodata->collect_details = opt.level >= APP;
+	skel->rodata->adaptive_ratio = opt.adaptive;
+	skel->rodata->stale_ns = opt.stale_us * 1000ULL;
+	skel->rodata->track_symbols = opt.symbols;
+	skel->rodata->tracing = opt.trace_path != NULL;
+	/* Hărțile opționale nefolosite nu trebuie să ocupe memorie în kernel. */
+	if (!opt.symbols)
+		bpf_map__set_max_entries(skel->maps.symbols, 1);
+	if (!opt.trace_path)
+		bpf_map__set_max_entries(skel->maps.trace_events, sysconf(_SC_PAGESIZE));
 	memory_active = optional && opt.level >= MEMORY;
 	disk_active = opt.block && optional;
 	if (!disk_active) {
@@ -1130,6 +1180,12 @@ static void usage(const char *prog)
 		"  -t, --top N          syscall types (default %d), individual calls capped at 8\n"
 		"  --profile NAME       basic, sched, memory, app, full (default)\n"
 		"  --block              include device-wide block I/O events\n"
+		"  --stuck-ms MS        report a syscall still running after MS (default %d, 0 = off)\n"
+		"  --stale-us US        count messages older than US as stale (default %d, 0 = off)\n"
+		"  --adaptive N         alert when a syscall takes N times longer than usual (2-1000)\n"
+		"  --symbols            latency for each market symbol, printed at the end\n"
+		"  --probe-cost         time spent in each eBPF program, printed at the end\n"
+		"  --trace FILE         interactive timeline, open it at ui.perfetto.dev\n"
 		"  -b, --basic          print only the required fields\n"
 		"  -L, --live           live dashboard on stderr\n"
 		"  -U, --no-uprobe      no end-to-end market latency uprobe\n"
@@ -1137,7 +1193,7 @@ static void usage(const char *prog)
 		"                       attached, so that no message is missed\n"
 		"  -v, --verbose        more diagnostics (repeatable)\n"
 		"  -q, --quiet          no diagnostics\n",
-		prog, DEFAULT_TOP_N);
+		prog, DEFAULT_TOP_N, DEFAULT_STUCK_MS, DEFAULT_STALE_US);
 }
 
 /* Intervalul închis exclude NaN, infinit și underflow/overflow (errno == ERANGE).
@@ -1184,6 +1240,12 @@ static int parse_args(int argc, char **argv)
 	static const struct option lopts[] = {
 		{ "block", no_argument, NULL, 1000 },
 		{ "profile", required_argument, NULL, 1001 },
+		{ "stuck-ms", required_argument, NULL, 1002 },
+		{ "stale-us", required_argument, NULL, 1003 },
+		{ "adaptive", required_argument, NULL, 1004 },
+		{ "symbols", no_argument, NULL, 1005 },
+		{ "probe-cost", no_argument, NULL, 1006 },
+		{ "trace", required_argument, NULL, 1007 },
 		{ "interval", required_argument, NULL, 'i' },
 		{ "duration", required_argument, NULL, 'd' },
 		{ "output", required_argument, NULL, 'o' },
@@ -1221,6 +1283,30 @@ static int parse_args(int argc, char **argv)
 			opt.level = i;
 			break;
 		}
+		case 1002:
+			if (parse_long(optarg, 0, 86400000, &val))
+				return -1;
+			opt.stuck_ms = val;
+			break;
+		case 1003:
+			if (parse_long(optarg, 0, MAX_MSG_AGE_NS / 1000, &val))
+				return -1;
+			opt.stale_us = val;
+			break;
+		case 1004:
+			if (parse_long(optarg, 2, 1000, &val))
+				return -1;
+			opt.adaptive = val;
+			break;
+		case 1005:
+			opt.symbols = true;
+			break;
+		case 1006:
+			opt.probe_cost = true;
+			break;
+		case 1007:
+			opt.trace_path = optarg;
+			break;
 		case 'i':
 			if (parse_double(optarg, 0.05, MAX_INTERVAL_SEC,
 					 &opt.interval))
@@ -1282,9 +1368,15 @@ static int parse_args(int argc, char **argv)
 	if (opt.basic) {
 		opt.block = false;
 		opt.live = false;
+		if (opt.trace_path) {
+			logmsg(0, "--trace needs the scheduler probes, which --basic disables\n");
+			return -1;
+		}
 	}
 	if (opt.level < FULL)
-		opt.alert_us = 0;
+		opt.alert_us = opt.adaptive = 0;
+	if (opt.no_uprobe)
+		opt.symbols = false;
 	return optind < argc ? 0 : -1;
 }
 
@@ -1292,7 +1384,8 @@ int main(int argc, char **argv)
 {
 	struct ring_buffer *rb = NULL;
 	__u64 start, last, deadline, now, end, period;
-	int ret = 1, err, i;
+	bool finished = false, trace_finished = false;
+	int ret = 1, err, i, stats_fd = -1;
 	pid_t pid;
 
 	out = stdout;
@@ -1363,6 +1456,18 @@ int main(int argc, char **argv)
 		logmsg(0, "Output and log must be distinct\n");
 		goto out;
 	}
+	if (opt.trace_path) {
+		if ((opt.out_path && !strcmp(opt.trace_path, opt.out_path)) ||
+		    (opt.log_path && !strcmp(opt.trace_path, opt.log_path))) {
+			logmsg(0, "The timeline needs its own file\n");
+			goto out;
+		}
+		trace_file = open_write_nofollow(opt.trace_path);
+		if (!trace_file) {
+			perror(opt.trace_path);
+			goto out;
+		}
+	}
 	single_mode = argc - optind == 1 && !opt.follow;
 	err = setup_bpf(pid, true);
 	/* Reîncercăm fără sondele opționale doar dacă acestea erau cerute efectiv. */
@@ -1398,6 +1503,17 @@ int main(int argc, char **argv)
 	if (!rb) {
 		logmsg(0, "Failed to create ring buffer\n");
 		goto out;
+	}
+	if (trace_file && ring_buffer__add(rb, bpf_map__fd(skel->maps.trace_events),
+					   on_trace, NULL)) {
+		logmsg(0, "Failed to create the timeline buffer\n");
+		goto out;
+	}
+	if (opt.probe_cost) {
+		/* Kernelul măsoară cât timp descriptorul rămâne deschis. */
+		stats_fd = bpf_enable_stats(BPF_STATS_RUN_TIME);
+		if (stats_fd < 0)
+			logmsg(0, "observer: probe cost unavailable: %s\n", strerror(errno));
 	}
 
 	for (i = optind; i < argc; i++) {
@@ -1469,22 +1585,42 @@ int main(int argc, char **argv)
 		if (ring_buffer__consume(rb) < 0)
 			goto out;
 		warn_unfollowed();
-		/* Actualizăm timestamp-ul și citim harta threads o singură dată pentru toate țintele. */
+		for (i = 0; i < ntargets; i++) {
+			struct target *t = &targets[i];
+
+			/* Verificăm întâi dacă acesta va fi ultimul eșantion. */
+			t->alive = target_alive(t->pid);
+			if (t->alive && !t->uprobe_tried)
+				attach_uprobe(t); /* Copil creat fără exec. */
+		}
+		/* Actualizăm timestamp-ul. Ordinea citirilor contează, vezi read_targets(). */
 		now = mono_ns();
+		read_targets();
 		__u32 nthreads = opt.basic ? 0 : load_threads();
 		for (i = 0; i < ntargets; i++) {
 			struct target *t = &targets[i];
-			/* Verificăm întâi dacă acesta va fi ultimul eșantion. */
-			bool alive = target_alive(t->pid);
 
-			if (alive && !t->uprobe_tried)
-				attach_uprobe(t); /* Copil creat fără exec. */
 			sample_target(t, (now - last) / 1e9, now, nthreads);
-			t->done = !alive;
+			t->done = !t->alive;
 		}
 		edge_count = 0;
 		if (disk_active)
 			print_disks((now - last) / 1e9);
+		finished = stopping || now >= end;
+		if (!opt.basic) {
+			scan_open_calls(last, now, nthreads);
+			for (i = 0; i < ntargets; i++) {
+				if (!finished && !targets[i].done)
+					continue;
+				print_diagnosis(&targets[i]);
+				print_symbols(targets[i].pid);
+			}
+		}
+		if (trace_file && finished) {
+			ring_buffer__consume(rb); /* Segmentele închise în timpul citirii. */
+			finish_trace(now, nthreads);
+			trace_finished = true;
+		}
 		if (fflush(out) || ferror(out))
 			goto out;
 		remove_done_targets();
@@ -1501,10 +1637,14 @@ int main(int argc, char **argv)
 			logmsg(1, "observer: all targets exited\n");
 			break;
 		}
-		if (stopping || now >= end)
+		if (finished)
 			break;
 	}
-	ret = read_errors ? 1 : 0;
+	if (trace_file && !trace_finished)
+		finish_trace(now, 0);
+	if (stats_fd >= 0)
+		print_probe_cost();
+	ret = read_errors || fflush(out) || (trace_file && (fflush(trace_file) || ferror(trace_file)));
 
 out:
 	if (rb)
@@ -1515,6 +1655,10 @@ out:
 		bpf_link__destroy(targets[i].retprobe);
 	}
 	free(slow_cpu);
+	if (stats_fd >= 0)
+		close(stats_fd);
+	if (trace_file)
+		fclose(trace_file);
 	observer_bpf__destroy(skel);
 	free(stats_percpu);
 	free(ext_percpu);

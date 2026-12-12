@@ -81,6 +81,7 @@ struct ext_stats {
 	/* Latența mesajelor măsurată cu uprobe. */
 	__u64 msgs;
 	__u64 msgs_invalid;
+	__u64 msgs_stale;	/* Prețuri aplicate după pragul --stale-us. */
 	__u64 recv_to_map[LOG2_BUCKETS];
 	__u64 map_time[LOG2_BUCKETS];
 	__u64 after_map[LOG2_BUCKETS];
@@ -99,6 +100,41 @@ struct sc_val {
 	__u64 count;
 	__u64 errors;
 	__u64 total_ns;
+	__u64 usual_ns;	/* Durata obișnuită: medie mobilă, cu ponderea 1/16 pentru apelul nou. */
+};
+
+/* Pragul adaptiv cere un minim de apeluri și ignoră duratele neglijabile. */
+#define ADAPT_MIN_CALLS 32
+#define ADAPT_MIN_NS 50000ULL
+
+/* Latența pe simbol bursier. Simbolul are cel mult 6 caractere și terminatorul. */
+#define SYMBOL_LEN 8
+#define MAX_SYMBOLS 4096
+struct symbol_key {
+	__u32 tgid;
+	char name[SYMBOL_LEN];
+};
+
+struct symbol_val {
+	__u64 count, total_ns, max_ns, stale;
+};
+
+/* Segmente pentru cronologia interactivă (--trace). */
+enum segment_type {
+	TR_CPU = 1,
+	TR_BLOCKED = 2,
+	TR_RUNNABLE = 3,
+	TR_SYSCALL = 4,
+	TR_MESSAGE = 5,
+};
+
+#define TRACE_BUFFER (4 * 1024 * 1024)
+struct trace_rec {
+	__u32 type, tgid, tid;
+	__u32 nr; /* Numărul apelului sau CPU-ul, după tip. */
+	__u64 ts, dur;
+	__s64 ret;
+	char name[SYMBOL_LEN];
 };
 
 /* Păstrăm cele mai lente apeluri pe fiecare CPU, apoi unim listele. */
@@ -224,6 +260,9 @@ struct event {
 	__u32 voluntary;
 	__u32 parent_tgid;
 	__u32 stopped; /* Proces oprit efectiv de sondă la exec. */
+	__u32 adaptive; /* Alertă dată de pragul adaptiv, nu de cel fix. */
+	__u32 pad;
+	__u64 usual_ns;
 	char comm[COMM_LEN];
 	char culprit[COMM_LEN];
 };

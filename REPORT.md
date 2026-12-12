@@ -124,6 +124,12 @@ observer [options] PID [PID...]
   -t, --top N          câte syscall-uri în breakdown (implicit 5)
   --profile NAME       basic, sched, memory, app sau full
   --block              cereri de disc, grupate pe dispozitiv
+  --stuck-ms MS        anunță un syscall care încă nu s-a terminat după MS (implicit 5000, 0 = oprit)
+  --stale-us US        numără ca expirate mesajele mai vechi de US (implicit 1000, 0 = oprit)
+  --adaptive N         alertă când un syscall durează de N ori mai mult decât de obicei (2-1000)
+  --symbols            latența fiecărui simbol bursier, la final
+  --probe-cost         timpul petrecut în fiecare program eBPF, la final
+  --trace FILE         cronologie interactivă pentru ui.perfetto.dev
   -b, --basic          doar câmpurile cerute în enunț
   -L, --live           dashboard live în terminal (stderr)
   -U, --no-uprobe      fără uprobe-ul de latență end-to-end
@@ -151,7 +157,7 @@ Cu mai multe PID-uri, ținta nu mai e o constantă `rodata`, ci un map `targets`
 | `rss_bytes` | tracepoint `kmem/rss_stat` | file + anon + shmem; contoarele pornesc de la valoarea curentă din `mm->rss_stat`, apoi se actualizează la fiecare eveniment |
 | `messages`, `messages_per_sec`, `messages_invalid`, `e2e_latency_us`, `e2e_latency_histogram_us` | uprobe pe `map_set()` din consumer | latența fiecărui update de piață, vezi 5.4 |
 
-Evenimente individuale, ca linii separate cu `"event"`: `thread_start`, `thread_exit`, `process_start` (cu `-f`), `exec`, `slow_syscall`. Sample-urile periodice au `"event":"sample"`.
+Evenimente individuale, ca linii separate cu `"event"`: `thread_start`, `thread_exit`, `process_start` (cu `-f`), `exec`, `slow_syscall`, `stuck_syscall`, iar la final `diagnosis`, `symbol_latency` și `probe_cost` (vezi 5.8). Sample-urile periodice au `"event":"sample"`.
 
 ### 5.3 Alerte cu cauza explicată (`-a US`)
 
@@ -226,8 +232,32 @@ Workload de test: `dd if=/dev/zero of=/dev/null bs=1`, un syscall storm, cel mai
 * `python3 scripts/plot.py results > results/summary.md` generează graficele istorice și tabelul centralizat. E doar Python standard, fără matplotlib.
 * `observer --live PID` afișează în terminal un tabel actualizat la fiecare interval (CPU%, p50/p99, context switches, runnable, blocked, mesaje, e2e p99) și ultimele 5 alerte.
 
+### 5.8 Concluzii automate și cronologie
+
+Fiecare funcție răspunde unei întrebări la care contoarele nu răspundeau. Testele sunt în `scripts/check.py --live`.
+
+| funcție | problema | cum se măsoară |
+|---|---|---|
+| `stuck_syscall` (mereu pornit) | un syscall apare în statistici abia la ieșire, deci producătorul blocat definitiv în `futex` (4.2) era invizibil | la fiecare interval căutăm apelurile care au încă intrare în `syscall_start` și depășesc `--stuck-ms`; fiecare apel se anunță o singură dată |
+| `diagnosis` (mereu pornit) | sute de linii JSON, dar nicio concluzie | la final împărțim timpul firelor în CPU, blocat și coadă, apoi alegem limita dominantă după apelul care a consumat cel mai mult timp |
+| `messages_stale` (mereu pornit) | un preț aplicat prea târziu nu mai e util | uprobe-ul compară vârsta mesajului cu `--stale-us` |
+| `--symbols` | media ascunde simbolurile actualizate cel mai târziu | map `{tgid, simbol}` cu număr, sumă, maxim și mesaje expirate |
+| `--adaptive N` | un prag fix nu se potrivește și pentru `recvfrom`, și pentru `fsync` | medie mobilă (pondere 1/16) per proces și tip de apel; alerta cere minimum 32 de apeluri anterioare și 50 µs |
+| `--probe-cost` | overhead-ul total nu arată care sondă costă | `bpf_enable_stats(BPF_STATS_RUN_TIME)`, apoi `run_cnt` și `run_time_ns` pentru fiecare program |
+| `--trace FILE` | ordinea evenimentelor se pierde în contoare | segmente trimise printr-un ring buffer separat de 4 MB, scrise în format Chrome Trace |
+
+Câmpul `bottleneck` din diagnostic poate fi `stuck_syscall`, `cpu_contention` (peste 25% din timp la coadă), `disk_sync`, `input`, `output`, `lock`, `sleep`, `child`, `io`, `cpu` sau `mixed`.
+
+Cronologia se deschide la [ui.perfetto.dev](https://ui.perfetto.dev) cu „Open trace file”. Fiecare fir are o bandă cu starea lui (rulează, blocat, așteaptă CPU) și una cu apelurile de sistem. Latența mesajelor apare ca grafic.
+
+Funcțiile oprite sunt constante `rodata`, deci verificatorul elimină ramurile lor la încărcare.
+
 ## 6. Limitări cunoscute
 
+* `diagnosis` folosește reguli simple. Arată unde s-a dus timpul, nu demonstrează cauza. `max_speedup_batch10` este o estimare optimistă: presupune că un `fsync` pentru 10 mesaje costă cât unul pentru un mesaj.
+* `stuck_syscall` nu vede apelurile începute înainte de atașare. Un `accept` sau `recvfrom` care așteaptă normal apare și el, dacă depășește pragul.
+* `--probe-cost` măsoară corpul programelor, nu și intrarea în sondă, care contează mai ales la uprobe. `on_switch` rulează la comutările întregii mașini. Cronometrarea adaugă ea însăși cost, deci nu o folosim la capturile finale.
+* `--trace` scrie câte un segment pentru fiecare apel și comutare. La sute de mii de apeluri pe secundă fișierul devine foarte mare, iar segmentele pierdute sunt numărate în `trace_dropped_total`.
 * `cpu-intensive/shm` poate rămâne blocat la nesfârșit din cauza mutex-ului fără `PTHREAD_PROCESS_SHARED` (4.2). Rezultatele lui acoperă 30 s, impuse de `TIMEOUT`.
 * `rss_bytes` vine din tracepoint-ul `rss_stat`, deci se actualizează doar când kernelul schimbă contorul. Până la prima schimbare de după atașare valoarea e `null`. Valoarea de pornire ignoră partea per-CPU a contoarelor, deci poate fi ușor diferită până când kernelul raportează contorul respectiv.
 * `cpu_time_ms` include felia curentă a thread-urilor care rulează (citită din map-ul `threads`), deci un proces care nu e scos niciodată de pe CPU tot apare corect.

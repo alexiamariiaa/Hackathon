@@ -263,10 +263,11 @@ static void print_details(const struct target *t, const struct ext_stats *d)
 	fprintf(out, "},\"partial\":%s,\"observer_health\":{"
 		"\"ringbuf_dropped_total\":%llu,\"map_failures_total\":%llu,"
 		"\"follow_failures_total\":%llu,\"stop_failures_total\":%llu,"
-		"\"read_errors_total\":%llu,\"sampling_delay_ms\":%.3f,"
+		"\"read_errors_total\":%llu,\"trace_dropped_total\":%llu,\"sampling_delay_ms\":%.3f,"
 		"\"memory_active\":%s,\"disk_active\":%s,\"map_probe\":%s,\"return_probe\":%s}",
 		partial ? "true" : "false", skel->bss->dropped, skel->bss->map_failures,
-		skel->bss->follow_failures, skel->bss->stop_failures, read_errors, late_ms,
+		skel->bss->follow_failures, skel->bss->stop_failures, read_errors,
+		skel->bss->trace_dropped, late_ms,
 		memory_active ? "true" : "false", disk_active ? "true" : "false",
 		t->uprobe ? "true" : "false", t->retprobe ? "true" : "false");
 }

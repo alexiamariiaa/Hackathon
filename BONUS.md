@@ -74,6 +74,14 @@ Am măsurat de cinci ori fiecare configurație pentru același consumator UNIX d
 
 [Toate cele 40 de măsurători](results/bonus/profiles.json) arată variații mari în VM. Timpii sub martor nu demonstrează o accelerare. În testul scurt, oprirea la exec și măsurarea mesajelor au un cost vizibil. Rezultatele nu izolează costul unei singure instrucțiuni sau al unei singure sonde.
 
+## Extensii adăugate după capturi
+
+Apeluri blocate, diagnostic final, prețuri expirate, latență pe simbol, prag adaptiv, costul fiecărei sonde și cronologie interactivă. Sunt descrise în [raport, secțiunea 5.8](REPORT.md#58-concluzii-automate-și-cronologie). Capturile din `results/` sunt mai vechi și nu conțin aceste câmpuri.
+
+```bash
+OBSERVER_ARGS="--symbols --adaptive 20 --trace /tmp/io.trace" RESULT_SUFFIX=-demo TIMEOUT=60 ./run.sh io-intensive unix consumer
+```
+
 ## Reproducere în VM
 
 ```bash

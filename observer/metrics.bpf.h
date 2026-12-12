@@ -1,6 +1,14 @@
 /* Extensii incluse după funcțiile comune ale programului BPF. */
 const volatile bool basic_only, collect_details;
-__u64 epoch, dropped, map_failures, stop_failures;
+__u64 epoch, dropped, map_failures, stop_failures, trace_dropped;
+
+/* Extensii pornite doar la cerere. Fiind constante la încărcare, verificatorul
+ * elimină complet ramurile oprite, deci ele nu costă nimic. */
+const volatile bool track_symbols, tracing;
+/* Alertă când apelul depășește de atâtea ori durata obișnuită. Zero dezactivează. */
+const volatile __u32 adaptive_ratio;
+/* Vârsta de la care un preț este considerat expirat. Zero dezactivează. */
+const volatile __u64 stale_ns;
 
 #define HASH_MAP(name, key_t, value_t, limit, type_id) \
 struct {                                              \
@@ -14,6 +22,12 @@ HASH_MAP(slowest, __u32, struct slow_pair, MAX_TARGETS, BPF_MAP_TYPE_PERCPU_HASH
 HASH_MAP(resources, struct resource_key, struct io_total, 4096, BPF_MAP_TYPE_HASH);
 HASH_MAP(inflight, __u64, struct disk_start, 16384, BPF_MAP_TYPE_HASH);
 HASH_MAP(disks, struct disk_key, struct disk_total, 128, BPF_MAP_TYPE_HASH);
+HASH_MAP(symbols, struct symbol_key, struct symbol_val, MAX_SYMBOLS, BPF_MAP_TYPE_HASH);
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, TRACE_BUFFER);
+} trace_events SEC(".maps");
 
 static const struct slow_pair empty_pair;
 static const struct disk_total empty_disk;
@@ -21,6 +35,71 @@ static const struct disk_total empty_disk;
 static __always_inline void count_failure(void)
 {
 	__sync_fetch_and_add(&map_failures, 1);
+}
+
+/* Trimitem un segment încheiat [from, to). Trezim cititorul abia când s-a strâns un
+ * sfert de buffer, altfel observerul ar rula după fiecare eveniment. */
+static __always_inline void trace(__u32 type, __u32 tgid, __u32 tid, __u32 nr,
+				  __u64 from, __u64 to, __s64 ret, const char *name)
+{
+	struct trace_rec *r;
+
+	if (!tracing || !from || to < from)
+		return;
+	r = bpf_ringbuf_reserve(&trace_events, sizeof(*r), 0);
+	if (!r) {
+		__sync_fetch_and_add(&trace_dropped, 1);
+		return;
+	}
+	r->type = type;
+	r->tgid = tgid;
+	r->tid = tid;
+	r->nr = nr;
+	r->ts = from;
+	r->dur = to - from;
+	r->ret = ret;
+	if (name)
+		__builtin_memcpy(r->name, name, SYMBOL_LEN);
+	else
+		__builtin_memset(r->name, 0, SYMBOL_LEN);
+	bpf_ringbuf_submit(r, bpf_ringbuf_query(&trace_events, BPF_RB_AVAIL_DATA) >= TRACE_BUFFER / 4 ?
+			      BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
+}
+
+/* Latența fiecărui simbol bursier. Maximul poate rata o actualizare simultană
+ * din alt fir. Numărul și suma sunt atomice. */
+static __always_inline void record_symbol(const struct symbol_key *key, __u64 age)
+{
+	struct symbol_val *v = bpf_map_lookup_elem(&symbols, key);
+
+	if (!v) {
+		struct symbol_val zero = {};
+
+		bpf_map_update_elem(&symbols, key, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&symbols, key);
+		if (!v) {
+			count_failure();
+			return;
+		}
+	}
+	__sync_fetch_and_add(&v->count, 1);
+	__sync_fetch_and_add(&v->total_ns, age);
+	if (stale_ns && age > stale_ns)
+		__sync_fetch_and_add(&v->stale, 1);
+	if (age > v->max_ns)
+		v->max_ns = age;
+}
+
+/* Comparăm cu durata obișnuită dinaintea apelului curent, apoi o actualizăm.
+ * Returnează durata obișnuită dacă apelul este neobișnuit de lent, altfel zero. */
+static __always_inline __u64 check_unusual(struct sc_val *v, __u64 duration)
+{
+	__u64 usual = v->usual_ns;
+	bool slow = v->count >= ADAPT_MIN_CALLS && duration >= ADAPT_MIN_NS &&
+		    duration > usual * adaptive_ratio;
+
+	v->usual_ns = v->count ? usual - usual / 16 + duration / 16 : duration;
+	return slow ? usual : 0;
 }
 
 /* Două liste pe CPU permit citirea intervalului încheiat fără a-l șterge pe cel curent. */

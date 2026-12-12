@@ -218,6 +218,150 @@ def live_tests(folder):
                     target.wait(timeout=4)
 
 
+# Un apel care durează mult mai mult decât intervalul și pragul de test.
+STUCK = """
+import os, threading, time
+r, w = os.pipe()
+threading.Timer(1.2, lambda: os.write(w, b'x')).start()
+os.read(r, 1)
+time.sleep(.1)
+"""
+
+# Șaizeci de pauze scurte stabilesc durata obișnuită, iar ultima o depășește clar.
+UNUSUAL = """
+import time
+for _ in range(60): time.sleep(.001)
+time.sleep(.15)
+"""
+
+BUSY = """
+import time
+until = time.monotonic() + .8
+while time.monotonic() < until: pass
+"""
+
+
+def observe(tmp, name, args, script=None, argv=None, cwd=None):
+    """Pornim ținta oprită la o barieră, atașăm observerul și întoarcem evenimentele."""
+    log, output = tmp / f"{name}.log", tmp / f"{name}.json"
+    argv = argv or [sys.executable, "-c", "import sys; sys.stdin.readline()\n" + script]
+    target = sp.Popen(argv, stdin=sp.PIPE, stdout=sp.DEVNULL, cwd=cwd)
+    observer = None
+    try:
+        with log.open("w") as err, output.open("w") as out:
+            observer = sp.Popen(command(*args, target.pid), stdout=out, stderr=err)
+            wait_ready(observer, log)
+            target.stdin.write(b"\n")
+            target.stdin.flush()
+            assert observer.wait(timeout=15) == 0, log.read_text()
+            assert target.wait(timeout=4) == 0
+        validate(output)
+        return target.pid, [json.loads(line) for line in output.read_text().splitlines()]
+    finally:
+        if observer and observer.poll() is None:
+            send_observer_signal(observer)
+            observer.wait(timeout=4)
+        if target.poll() is None:
+            target.terminate()
+            target.wait(timeout=4)
+
+
+def pick(events, kind):
+    return [e for e in events if e.get("event") == kind]
+
+
+def check_trace(path, cpu_ms):
+    """Segmentele de pe aceeași bandă nu au voie să se suprapună."""
+    trace = json.loads(path.read_text())
+    tracks, running = {}, 0
+    for e in trace:
+        if e["ph"] == "X":
+            tracks.setdefault((e["pid"], e["tid"]), []).append((e["ts"], e["ts"] + e["dur"]))
+            running += e["dur"] / 1000 if e["name"] == "running" else 0
+    assert len(tracks) >= 2
+    for spans in tracks.values():
+        spans.sort()
+        assert all(a[1] <= b[0] + .01 for a, b in zip(spans, spans[1:])), path
+    assert abs(running - cpu_ms) <= max(2, cpu_ms * .05), (running, cpu_ms)
+    return trace
+
+
+def insight_tests():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        for args in (["--adaptive", "1"], ["--stuck-ms", "-1"], ["-b", "--trace", tmp / "x"]):
+            p = sp.run(command(*args, os.getpid()), capture_output=True, timeout=5)
+            assert p.returncode and b"Usage" in p.stderr, args
+
+        # Apelul blocat se anunță o singură dată, deși durează mai multe intervale.
+        _, events = observe(tmp, "stuck", ["-i", ".1", "--stuck-ms", "400"], STUCK)
+        stuck = [e for e in pick(events, "stuck_syscall") if e["syscall"] == "read"]
+        assert len(stuck) == 1 and 400 <= stuck[0]["elapsed_ms"] < 700, stuck
+        assert stuck[0]["state"] == "blocked" and stuck[0]["blocked_ms"] > 350, stuck
+        _, events = observe(tmp, "stuck_off", ["-i", ".1", "--stuck-ms", "0"], STUCK)
+        assert not pick(events, "stuck_syscall")
+        # Oprirea observerului în timpul apelului trebuie să ajungă în diagnostic.
+        _, events = observe(tmp, "stuck_end", ["-i", ".1", "--stuck-ms", "300", "-d", ".9"], STUCK)
+        assert pick(events, "diagnosis")[0]["bottleneck"] == "stuck_syscall"
+        print("stuck OK")
+
+        _, events = observe(tmp, "unusual", ["--adaptive", "20"], UNUSUAL)
+        alerts = [e for e in pick(events, "slow_syscall") if e["syscall"] == "clock_nanosleep"]
+        assert len(alerts) == 1 and alerts[0]["trigger"] == "adaptive", alerts
+        assert alerts[0]["duration_us"] > 20 * alerts[0]["usual_us"] > 20000, alerts
+        assert pick(events, "diagnosis")[0]["bottleneck"] == "sleep"
+        print("adaptive OK")
+
+        trace = tmp / "trace.json"
+        _, events = observe(tmp, "busy", ["--probe-cost", "--trace", trace], BUSY)
+        diagnosis = pick(events, "diagnosis")
+        assert len(diagnosis) == 1 and diagnosis[0]["bottleneck"] == "cpu", diagnosis
+        parts = sum(diagnosis[0][k] for k in ("cpu_percent", "blocked_percent", "runnable_percent"))
+        assert abs(parts - 100) < .3, diagnosis
+        check_trace(trace, pick(events, "sample")[-1]["cpu_time_ms"])
+        cost = pick(events, "probe_cost")[0]
+        assert {"on_sys_enter", "on_sys_exit", "on_switch"} <= {p["name"] for p in cost["probes"]}
+        assert abs(sum(p["total_ms"] for p in cost["probes"]) - cost["total_ms"]) < .1
+        print("diagnosis, timeline, probe cost OK")
+
+        message_test(tmp)
+
+
+def message_test(tmp):
+    """Consumatorul UNIX real: numărăm mesajele expirate și pe cele ale fiecărui simbol."""
+    work, binary = ROOT / "market-data/unix-sock", ROOT / "bazel-bin/market-data"
+    socket = Path("/tmp/producer_consumer.sock")
+    if socket.exists():
+        raise RuntimeError(f"Socket ocupat: {socket}")
+    for name, stale in (("all_stale", 1), ("none_stale", 100000000)):
+        server = sp.Popen([binary / "md-unix-producer"], cwd=work, stdout=sp.DEVNULL)
+        try:
+            until = time.monotonic() + 3
+            while not socket.exists() and time.monotonic() < until:
+                time.sleep(.01)
+            trace = tmp / f"{name}.trace"
+            _, events = observe(tmp, name, ["-s", "--symbols", "-t", "512", "--trace", trace,
+                                            "--stale-us", stale], cwd=work,
+                                argv=["bash", "-c", 'read -r; exec "$0"', binary / "md-unix-consumer"])
+            assert server.wait(timeout=5) == 0
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                server.wait(timeout=3)
+                socket.unlink(missing_ok=True)
+        samples = pick(events, "sample")
+        assert sum(r["messages"] for r in samples) == 100
+        expected = 100 if name == "all_stale" else 0
+        assert sum(r["messages_stale"] for r in samples) == expected
+        table = pick(events, "symbol_latency")
+        assert len(table) == 1 and table[0]["symbols"] == len(table[0]["slowest"])
+        assert sum(s["updates"] for s in table[0]["slowest"]) == 100
+        assert sum(s["stale"] for s in table[0]["slowest"]) == expected
+        assert all(s["symbol"] and s["mean_us"] <= s["max_us"] for s in table[0]["slowest"])
+        assert sum(e["ph"] == "C" for e in check_trace(trace, samples[-1]["cpu_time_ms"])) == 100
+    print("stale, symbols OK")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, help="18 capturi cu pragul de 10 ms")
@@ -228,6 +372,7 @@ if __name__ == "__main__":
     if opt.matrix:
         matrix(opt.matrix)
     if opt.live:
+        insight_tests()
         live_tests(opt.output)
     for name in opt.files:
         rows = validate(name)
