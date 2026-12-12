@@ -1,2 +1,6 @@
 # Bazel output links
 /bazel-*
+
+# run.sh / observer diagnostics and workload output
+results/**/*.log
+*/*/updates.log

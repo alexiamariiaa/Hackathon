@@ -4,6 +4,15 @@
 #   ipc:      shm | unix | net
 #   role:     consumer (default) | producer
 # Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
+#
+# Environment:
+#   TIMEOUT=<sec>  stop the workload after <sec> seconds (default: 0 = wait
+#                  until both processes exit). Useful for workloads that
+#                  never finish (e.g. a lost wakeup in cpu-intensive/shm).
+#
+# The observed process is started stopped (SIGSTOP) and resumed only after
+# the observer has attached, so short workloads are observed from their
+# first system call instead of being missed entirely.
 
 set -euo pipefail
 
@@ -16,6 +25,7 @@ usage() {
 workload=$1
 ipc=$2
 role=${3:-consumer}
+timeout_s=${TIMEOUT:-0}
 
 case $workload in
 market-data) prefix=md ;;
@@ -45,6 +55,7 @@ bazel build //... >/dev/null
 
 bin=$root/bazel-bin
 out=$root/results/$workload-$ipc-$role.json
+log=$root/results/$workload-$ipc-$role.log
 mkdir -p "$root/results"
 
 pids=()
@@ -54,25 +65,65 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Start a binary stopped; it keeps the same PID once resumed (exec).
+start_stopped() {
+	bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
+}
+
+# Attach the observer to $1, wait until its programs are attached, resume $1.
+observe_and_resume() {
+	local target=$1 i
+
+	# wait until the wrapper has actually stopped itself
+	for i in $(seq 100); do
+		[ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" = T ] && break
+		sleep 0.01
+	done
+
+	: >"$log"
+	$sudo "$bin/observer/observer" "$target" >"$out" 2>"$log" &
+	pids+=("$!")
+	for i in $(seq 500); do
+		grep -q Watching "$log" && break
+		sleep 0.02
+	done
+	kill -CONT "$target"
+}
+
 # Workloads open their input files relative to the variant directory.
 cd "$root/$workload/$dir"
 
-"$bin/$workload/$prefix-$ipc-producer" >/dev/null &
-producer=$!
-pids+=("$producer")
-sleep 0.5
+producer_bin=$bin/$workload/$prefix-$ipc-producer
+consumer_bin=$bin/$workload/$prefix-$ipc-consumer
 
-"$bin/$workload/$prefix-$ipc-consumer" >/dev/null &
-consumer=$!
-pids+=("$consumer")
+if [ "$role" = producer ]; then
+	start_stopped "$producer_bin"
+	producer=$!
+	pids+=("$producer")
+	observe_and_resume "$producer"
+	sleep 0.5
+	"$consumer_bin" >/dev/null &
+	consumer=$!
+	pids+=("$consumer")
+else
+	"$producer_bin" >/dev/null &
+	producer=$!
+	pids+=("$producer")
+	sleep 0.5
+	start_stopped "$consumer_bin"
+	consumer=$!
+	pids+=("$consumer")
+	observe_and_resume "$consumer"
+fi
 
-target=$producer
-[ "$role" = consumer ] && target=$consumer
-
-$sudo "$bin/observer/observer" "$target" >"$out" &
-pids+=("$!")
-
-wait "$consumer" "$producer" || true
+start=$SECONDS
+while kill -0 "$consumer" 2>/dev/null || kill -0 "$producer" 2>/dev/null; do
+	if [ "$timeout_s" -gt 0 ] && [ $((SECONDS - start)) -ge "$timeout_s" ]; then
+		echo "Timeout after ${timeout_s}s, stopping the workload" >&2
+		break
+	fi
+	sleep 0.2
+done
 # Let the observer emit the last interval.
 sleep 1.5
 

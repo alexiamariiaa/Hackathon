@@ -52,9 +52,14 @@ static void stats_add(struct syscall_stats *dst,
 static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
-	/* TODO 5: dst -= src, field by field (see stats_add()). */
-	(void)dst;
-	(void)src;
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->duration_hist[b] -= src->duration_hist[b];
+
+	dst->errors -= src->errors;
+	dst->unmatched_exits -= src->unmatched_exits;
+	dst->start_failures -= src->start_failures;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -64,18 +69,17 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	int cpu;
 	int err;
 
-	/*
-	 * TODO 6: stats is a PERCPU_ARRAY. Read key 0 into percpu (one entry
-	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
-	 */
-	(void)map;
-	(void)percpu;
-	(void)ncpus;
-	(void)zero;
-	(void)cpu;
-	(void)err;
-	(void)stats_add;
 	memset(total, 0, sizeof(*total));
+
+	/* For per-CPU maps the value buffer holds one entry per possible CPU. */
+	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+				   (size_t)ncpus * sizeof(*percpu), 0);
+	if (err)
+		return err;
+
+	for (cpu = 0; cpu < ncpus; cpu++)
+		stats_add(total, &percpu[cpu]);
+
 	return 0;
 }
 

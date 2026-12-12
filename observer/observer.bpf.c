@@ -38,38 +38,74 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 
 static __always_inline __u32 duration_bucket(__u64 ns)
 {
-	/* TODO 1: Map ns to a bucket: <10us, <100us, <1ms, <10ms, >=10ms. */
-	(void)ns;
-	return 0;
+	if (ns < 10 * NSEC_PER_USEC)
+		return 0;
+	if (ns < 100 * NSEC_PER_USEC)
+		return 1;
+	if (ns < NSEC_PER_MSEC)
+		return 2;
+	if (ns < 10 * NSEC_PER_MSEC)
+		return 3;
+	return SYSCALL_HIST_BUCKETS - 1;
 }
 
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(void *ctx)
 {
-	/*
-	 * TODO 2: If the current thread belongs to target_tgid, store the
-	 * entry timestamp (bpf_ktime_get_ns()) in syscall_start, keyed by
-	 * pid_tgid. Increment start_failures if the update fails.
-	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *s;
+	__u64 ts;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	ts = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
+		s = this_cpu_stats();
+		if (s)
+			s->start_failures++;
+	}
 	return 0;
 }
 
 SEC("tracepoint/raw_syscalls/sys_exit")
 int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 {
-	/*
-	 * TODO 3: For target threads:
-	 *  - look up the entry timestamp; if missing, increment unmatched_exits
-	 *  - compute the duration, delete the entry from syscall_start
-	 *  - increment the matching duration_hist bucket
-	 *  - increment errors if ctx->ret < 0
-	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *s;
+	__u64 *start, now, duration;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	s = this_cpu_stats();
+	if (!s)
+		return 0;
+
+	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	if (!start) {
+		/* e.g. the syscall began before the observer attached */
+		s->unmatched_exits++;
+		return 0;
+	}
+
+	now = bpf_ktime_get_ns();
+	duration = now > *start ? now - *start : 0;
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	s->duration_hist[duration_bucket(duration)]++;
+	if (ctx->ret < 0)
+		s->errors++;
 	return 0;
 }
 
 SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
-	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
+	/* Runs in the context of the exiting thread. */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	if (is_target(pid_tgid))
+		bpf_map_delete_elem(&syscall_start, &pid_tgid);
 	return 0;
 }
