@@ -1,6 +1,6 @@
 #!/bin/bash
-# Comparam costul urmăririi cu strace și efectul plasării proceselor pe CPU.
-# Păstrăm rezultatele separat de cele 18 rulări obligatorii.
+# Compare eBPF observer overhead against strace and measure CPU placement effects.
+# Results are stored separately from the 18 required runs.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
@@ -30,14 +30,14 @@ cleanup() {
 		kill "$pid" 2>/dev/null || true
 		kill -CONT "$pid" 2>/dev/null || true
 	fi
-	# Oprim și observerul pornit cu sudo dacă scriptul este întrerupt.
+	# Also stop the sudo-launched observer if the script is interrupted.
 	if [ -n "${opid:-}" ]; then
 		$sudo kill "$opid" 2>/dev/null || true
 	fi
 }
 trap cleanup EXIT
 
-# Buclele de lucru concurează cu aplicația pe același nucleu.
+# Busy loops compete with the target application on the same CPU core.
 start_hogs() {
 	local i
 	for i in $(seq "$2"); do
@@ -46,12 +46,12 @@ start_hogs() {
 	done
 }
 
-# Costul observării pentru apeluri scurte.
+# Measure tracing overhead on a short-syscall storm.
 N=${N:-400000}
 storm=(dd if=/dev/zero of=/dev/null bs=1 count="$N" status=none)
 echo "== overhead: ${storm[*]} (2*$N syscalls)"
 
-# Folosim același wrapper SIGSTOP/SIGCONT și pentru martor, pentru o comparație echitabilă.
+# Use the same SIGSTOP/SIGCONT wrapper for the bare baseline so the comparison is fair.
 bare=()
 for _ in 1 2 3; do
 	bash -c 'kill -STOP $$; exec "$0" "$@"' "${storm[@]}" &
@@ -92,7 +92,7 @@ for k in 1 2 3; do
 	opid=
 done
 
-# Pentru strace micșorăm lotul și normalizăm timpii la numărul de apeluri.
+# Use a smaller batch for strace and normalize elapsed time per syscall.
 SN=${STRACE_N:-20000}
 strc=()
 for _ in 1 2 3; do
@@ -115,12 +115,12 @@ awk -v n=$((2 * N)) -v sn=$((2 * SN)) -v b="$b" -v o="$o" -v t="$t" 'BEGIN {
 	printf "\"ebpf_overhead_pct\":%.1f,\"strace_slowdown_x\":%.1f}\n", (no / nb - 1) * 100, nt / nb
 }' | tee "$exp/overhead.json"
 
-# Comparăm nuclee separate, același nucleu și încărcare suplimentară.
+# Compare split cores, same core, and extra CPU contention (hogs).
 run() { # name workload ipc [env...]
 	local name=$1 w=$2 i=$3 out
 	shift 3
 	echo "== $name: $w $i $*"
-	# Păstrăm mesajul complet de eroare dacă run.sh eșuează.
+	# Preserve the full error output if run.sh fails.
 	if ! out=$(env "$@" OBSERVER_ARGS="-a 10000" RESULT_SUFFIX="-$name" TIMEOUT=180 \
 		./run.sh "$w" "$i" consumer 2>&1); then
 		echo "$out" >&2

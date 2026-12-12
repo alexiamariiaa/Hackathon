@@ -39,7 +39,7 @@ genrule(
 
 # Bonus: syscall number -> name table for this architecture, generated from
 # the C library headers (no hard-coded x86-only list).
-# Deduplicăm după număr pentru a evita avertismente -Woverride-init la compilare.
+# Deduplicate by syscall number to avoid -Woverride-init compiler warnings.
 genrule(
     name = "syscall_names_h",
     outs = ["syscall_names.h"],

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compară aceleași 100 de mesaje UNIX pe un consumator cu profiluri diferite."""
+"""Benchmark observer overhead across profiles on the same 100-message UNIX consumer."""
 import argparse
 import os, select
 import json
@@ -28,7 +28,7 @@ PROFILES = {
 
 
 def trial(name, tmp):
-    # Nu interferăm cu altă rulare care folosește aceeași cale UNIX.
+    # Do not interfere with another run using the same UNIX socket path.
     if SOCKET.exists():
         raise RuntimeError(f"Socket ocupat: {SOCKET}")
     server = sp.Popen([BIN / "md-unix-producer"], cwd=WORK, stdout=sp.DEVNULL)
@@ -40,7 +40,7 @@ def trial(name, tmp):
             time.sleep(.005)
         if not SOCKET.exists():
             raise RuntimeError("Producătorul nu a pornit")
-        # Aceeași barieră înainte de exec pentru toate profilurile, inclusiv martorul.
+        # Use the same pre-exec barrier for every profile, including the bare baseline.
         client = sp.Popen(["bash", "-c", 'read -r; exec "$0"', BIN / "md-unix-consumer"],
                           cwd=WORK, stdin=sp.PIPE, stdout=sp.DEVNULL)
         with log.open("w") as err, output.open("w") as out:
@@ -48,10 +48,10 @@ def trial(name, tmp):
                 obs = sp.Popen(command("-i", ".1", *PROFILES[name], client.pid),
                                stdout=out, stderr=err)
                 wait_ready(obs, log)
-            # Deschidem pidfd înainte de pornirea cronometrului ca să nu măsurăm acest syscall.
+            # Open pidfd before starting the timer so this syscall is excluded from the measurement.
             fd = os.pidfd_open(client.pid)
             try:
-                # Măsurăm timpul până la ieșirea consumatorului, fără încărcarea eBPF.
+                # Measure time until consumer exit, excluding BPF program load/attach.
                 begin = time.monotonic_ns()
                 client.stdin.write(b"\n")
                 client.stdin.flush()
@@ -77,7 +77,7 @@ def trial(name, tmp):
                                    for l in output.read_text().splitlines())
         return result
     finally:
-        # Observerul rulează cu sudo (root), deci trebuie semnalizat prin sudo kill.
+        # The observer runs under sudo (root), so signal it via sudo kill.
         if obs and obs.poll() is None:
             send_observer_signal(obs)
             obs.wait(timeout=3)
@@ -88,7 +88,7 @@ def trial(name, tmp):
                     killed_server = True
                 proc.terminate()
                 proc.wait(timeout=3)
-        # Dacă am omorât forțat serverul nostru, curățăm socketul rămas pe disc.
+        # If we force-killed our own server, clean up the leftover UNIX socket file.
         if killed_server and SOCKET.exists():
             SOCKET.unlink(missing_ok=True)
 
@@ -103,7 +103,7 @@ def main():
     rng = random.Random(42)
     with tempfile.TemporaryDirectory() as tmp:
         for _ in range(args.trials):
-            # Alternăm ordinea pentru ca încălzirea cache-ului să nu avantajeze același profil.
+            # Shuffle profile order each round so cache warming does not bias the same profile.
             for k in rng.sample(list(PROFILES), len(PROFILES)):
                 runs[k].append(trial(k, Path(tmp)))
     med = {k: statistics.median(r["ms"] for r in v) for k, v in runs.items()}

@@ -1,11 +1,11 @@
-/* Agregări în user space. Funcțiile de aici folosesc scheletul și ieșirea din main.c. */
+/* User-space aggregations. Helpers here share the BPF skeleton and output stream from main.c. */
 static struct slow_pair *slow_cpu;
 static __u64 sample_epoch;
 static bool memory_active, disk_active;
 static double late_ms;
 static bool partial;
 
-/* Inserăm numai primele N valori, inclusiv apelurile cu durate egale. */
+/* Keep only the top N slowest calls across all CPUs (including ties). */
 static void print_slowest(pid_t pid)
 {
 	struct slow_call best[SLOW_N] = {};
@@ -42,7 +42,7 @@ static void print_slowest(pid_t pid)
 	fprintf(out, "]");
 }
 
-/* Copia anterioară rămâne locală. Nu resetăm un contor pe care kernelul îl modifică. */
+/* Keep the previous snapshot locally; never reset a counter the kernel is mutating. */
 static struct {
 	struct resource_key key;
 	struct io_total prev;
@@ -79,29 +79,29 @@ static void print_resources(pid_t pid)
 			read_errors++;
 			continue;
 		}
-		/* Căutăm cheia în tot vectorul io_cache ca să găsim valoarea ei anterioară.
-		 * Nu ne oprim la primul slot gol (tgid == 0), pentru că dacă alt PID a ieșit
-		 * și și-a golit slotul 0, cheia PID-ului curent ar putea fi mai departe (ex. slotul 1).
-		 * Reținem primul slot gol în `slot` doar ca rezervă, în caz că cheia e chiar nouă. */
+		/* Scan the full io_cache to find the previous snapshot for this key.
+		 * Do not stop at the first empty slot (tgid == 0): if another PID exited
+		 * and cleared slot 0, this PID's entry could live further down (e.g. slot 1).
+		 * Remember the first empty slot as a fallback only if the key is genuinely new. */
 		int slot = -1;
 
 		for (i = 0; i < 4096; i++) {
 			if (!io_cache[i].key.tgid) {
-				/* Am găsit un loc liber; îl ținem minte doar dacă nu am găsit deja altul. */
+				/* Found an empty slot; keep it only if we haven't seen one yet. */
 				if (slot < 0)
 					slot = (int)i;
 			} else if (!memcmp(&k, &io_cache[i].key, sizeof(k))) {
-				/* Am găsit exact cheia căutată -> ne oprim imediat și folosim slotul ei! */
+				/* Exact key match found -> stop and reuse its slot. */
 				slot = (int)i;
 				break;
 			}
 		}
 		if (slot < 0) {
-			/* Cache-ul de 4096 intrări e complet plin. */
+			/* Local cache of 4096 entries is completely full. */
 			read_errors++;
 			continue;
 		}
-		/* Salvăm cheia în slot (dacă e nouă, prev este deja 0) și luăm pointer la totalul anterior. */
+		/* Store key in the chosen slot (if new, prev is already zero) and grab previous totals. */
 		io_cache[slot].key = k;
 		p = &io_cache[slot].prev;
 		if (!memcmp(&v, p, sizeof(v)))
@@ -124,14 +124,14 @@ static void release_resources(pid_t pid)
 	struct resource_key del[256];
 	int n;
 
-	/* 1. Golim din cache-ul local (user-space) toate intrările care aparțineau acestui PID. */
+	/* 1. Clear all user-space io_cache entries belonging to this PID. */
 	for (int i = 0; i < 4096; i++) {
 		if (io_cache[i].key.tgid == (__u32)pid)
 			memset(&io_cache[i], 0, sizeof(io_cache[i]));
 	}
-	/* 2. Parcurgem direct harta BPF `resources` din kernel și ștergem în loturi de câte 256
-	 * toate cheile acestui PID (inclusiv dacă procesul a murit înainte să fie citit în io_cache).
-	 * Adunăm cheile într-un vector înainte să le ștergem ca să nu stricăm iteratorul hărții. */
+	/* 2. Walk the kernel BPF `resources` map directly and delete all keys for this PID
+	 * in batches of 256 (even if the process exited before ever reaching io_cache).
+	 * Collect keys first so we never mutate the map while iterating it. */
 	do {
 		struct resource_key k, next, *prev = NULL;
 
@@ -145,11 +145,11 @@ static void release_resources(pid_t pid)
 		for (int i = 0; i < n; i++)
 			bpf_map_delete_elem(fd, &del[i]);
 	} while (n == 256);
-	/* 3. Ștergem și lista cu cele mai lente apeluri ale acestui PID. */
+	/* 3. Remove the per-PID slowest-calls map entry as well. */
 	bpf_map_delete_elem(bpf_map__fd(skel->maps.slowest), &pid);
 }
 
-/* Indexăm după PID-uri, deoarece poziția unei ținte se poate schimba la final de interval. */
+/* Index wake edges by PID pair because target array indices can shift on compaction. */
 static struct {
 	__u32 from, to;
 	struct edge stats;
@@ -203,7 +203,7 @@ static void print_wakes(pid_t pid)
 	fprintf(out, "]");
 }
 
-/* Emit unul singur pe dispozitiv, chiar dacă urmăresc mai multe PID-uri. */
+/* Emit one record per block device per interval, even when watching multiple PIDs. */
 static void print_disks(double seconds)
 {
 	static struct disk_key keys[128];

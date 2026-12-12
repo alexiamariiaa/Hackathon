@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cronologie și graf orientat al trezirilor, direct din capturi JSONL."""
+"""Render process timelines and directed wakeup graphs directly from JSONL captures."""
 from collections import Counter, defaultdict
 from html import escape
 import json
@@ -24,7 +24,7 @@ def save(path, height, body):
 
 
 def timeline(path, pid, rows):
-    # Folosim duratele monotone reale. Axele verticale au scări independente.
+    # Use actual monotonic interval durations; vertical axes are scaled independently.
     width, left = 770, 230
     seconds = sum(r["interval_s"] for r in rows) or 1
     body = [label(32, 39, "Cronologia procesului", 24, bold=700),
@@ -62,7 +62,7 @@ def timeline(path, pid, rows):
 
 
 def graph(path, edges):
-    # Reunim histogramele înainte de a estima percentilele întregii rulări.
+    # Merge histograms across intervals before estimating full-run percentiles.
     body = [label(32, 40, "Treziri între procese", 24, bold=700),
             label(32, 67, "Sursa trezirii → procesul programat pe CPU. Întârzierile sunt în µs.", 14, MUTED)]
     for i, ((src, dst), group) in enumerate(sorted(edges.items())):
@@ -72,7 +72,7 @@ def graph(path, edges):
                 h[upper] += count
         hist = sorted(h.items())
         n = sum(h.values())
-        # Protejăm împărțirea la zero dacă o muchie nu are observații în histogramă.
+        # Guard against division by zero if an edge has no histogram samples.
         mean = sum(e["mean_us"] * e["count"] for e in group) / n if n else 0.0
         migrations = sum(e["migrations"] for e in group)
         y = 133 + i * 110

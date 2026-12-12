@@ -46,7 +46,7 @@ def pct(hist, p, cap=None):
     total = sum(c for _, c in hist)
     if not total:
         return 0.0
-    # Estimare în interiorul clasei, limitată la domeniul acceptat de probă.
+    # Linear interpolation within the bucket, capped to the probe's accepted domain.
     target, cum = p * total, 0
     for upper, c in hist:
         if cum + c >= target:
@@ -73,7 +73,7 @@ def summarize(samples):
         sc = merge_hist(samples, "syscall_latency_histogram_us")
         e2e = merge_hist(samples, "e2e_latency_histogram_us")
         top = {}
-        # Capturile vechi au folosit pragul de 60 s și un top trunchiat.
+        # Older captures used a 60s cap and a truncated top list.
         cap = 300e6 if "messages_invalid" in samples[0] else 60e6
         elapsed, series = 0.0, []
         for x in samples:
@@ -165,7 +165,7 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
                     continue
                 y = ymap(v)
                 x = x0 + gw * 0.1 + si * bw
-                # Prevenim lățimi SVG negative când există multe bare înguste.
+                # Prevent negative SVG rect widths when many narrow bars are drawn.
                 b.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(0.5, bw - 2):.1f}" '
                          f'height="{T + ph - y:.1f}" fill="{COLORS[si % 6]}"/>'
                          f'<text x="{x + bw / 2 - 1:.1f}" y="{y - 3:.1f}" '
@@ -184,7 +184,7 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
 
 
 def line_chart(path, title, series, ylabel):
-    """Toate seriile folosesc timpul scurs, chiar când eșantioanele întârzie."""
+    """Plot all series against actual elapsed time, even if samples arrive late."""
     W, H, L, R, T, B = 760, 340, 70, 150, 40, 50
     pw, ph = W - L - R, H - T - B
     end = max((x for v in series.values() for x, _ in v), default=1) or 1
@@ -225,7 +225,7 @@ def main():
         name = os.path.basename(f)[:-5]
         samples, events = load(f)
         if len({s["pid"] for s in samples}) > 1:
-            # Nu adunăm timpii cumulativi ai unor procese diferite.
+            # Do not sum cumulative CPU times across different processes.
             continue
         s = summarize(samples)
         if s:

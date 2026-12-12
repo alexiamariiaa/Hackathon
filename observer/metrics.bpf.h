@@ -1,4 +1,4 @@
-/* Extensii incluse după funcțiile comune ale programului BPF. */
+/* Extensions included after the common helper functions of observer.bpf.c. */
 const volatile bool basic_only, collect_details;
 __u64 epoch, dropped, map_failures, stop_failures;
 
@@ -23,7 +23,8 @@ static __always_inline void count_failure(void)
 	__sync_fetch_and_add(&map_failures, 1);
 }
 
-/* Două liste pe CPU permit citirea intervalului încheiat fără a-l șterge pe cel curent. */
+/* Two alternating lists per CPU let user space read the finished interval
+ * without clearing or racing with the currently active interval. */
 static __noinline void record_slow(__u32 pid, __u32 tid, __u32 nr, __u64 ns, long ret)
 {
 	struct slow_pair *pair = bpf_map_lookup_elem(&slowest, &pid);
@@ -44,7 +45,7 @@ static __noinline void record_slow(__u32 pid, __u32 tid, __u32 nr, __u64 ns, lon
 		__builtin_memset(list, 0, sizeof(*list));
 		list->epoch = gen;
 	}
-	/* Înlocuim doar minimul local. Topul global se formează în user space. */
+	/* Replace only the local minimum; the global top-N is merged in user space. */
 #pragma unroll
 	for (int i = 1; i < SLOW_N; i++)
 		if (list->calls[i].ns < list->calls[k].ns)
@@ -53,7 +54,8 @@ static __noinline void record_slow(__u32 pid, __u32 tid, __u32 nr, __u64 ns, lon
 		list->calls[k] = (struct slow_call){ns, nr, tid, ret};
 }
 
-/* Capturăm resursa la intrare, înainte ca alt fir să poată refolosi descriptorul. */
+/* Capture resource identity (dev, inode, mode) on syscall entry, before another
+ * thread can close and reuse the same file descriptor number. */
 static __always_inline void identify_fd(struct tstate *t, __u32 fd)
 {
 	struct task_struct *task = (void *)bpf_get_current_task();
@@ -101,7 +103,8 @@ static __noinline void record_io(struct tstate *t, __u8 cls, long ret)
 	}
 }
 
-/* Un fsync final suplimentar nu trebuie atribuit din nou ultimului mesaj. */
+/* Track per-message pipeline stages (recv -> map_set -> fsync).
+ * Clear t->mapped after the first sync so an extra trailing fsync is not double-counted. */
 static __always_inline void record_stage(struct tstate *t, struct ext_stats *e,
 					__u8 cls, long ret, __u64 duration)
 {
@@ -119,7 +122,7 @@ static __always_inline void record_stage(struct tstate *t, struct ext_stats *e,
 	t->mapped = 0;
 }
 
-/* Cererile de disc sunt globale. Finalizarea poate veni pe alt CPU, din alt proces. */
+/* Block requests are device-wide; completion can run on another CPU or process context. */
 SEC("tp_btf/block_rq_issue")
 int BPF_PROG(on_issue, struct request *rq)
 {
@@ -137,19 +140,19 @@ int BPF_PROG(on_issue, struct request *rq)
 			return 0;
 		}
 	}
-	/* Verificăm dacă cererea de disc (adresa struct request *) este deja în harta inflight. */
+	/* Check whether this request pointer is already present in the inflight map. */
 	struct disk_start *old = bpf_map_lookup_elem(&inflight, &key);
 
 	if (old) {
-		/* Dacă intrarea veche e mai veche de 300s, probabil o cerere anterioară a fost
-		 * anulată fără block_rq_complete și kernelul a refolosit adresa în memorie: o suprascriem. */
+		/* If the existing entry is older than 300s, a previous request was likely
+		 * aborted without block_rq_complete and the slab address was reused: overwrite it. */
 		if (st.ts > old->ts && st.ts - old->ts > MAX_MSG_AGE_NS)
 			bpf_map_update_elem(&inflight, &key, &st, BPF_ANY);
 		else
-			/* Altfel e o reemitere reală (reissue): păstrăm ora primei trimiteri și incrementăm contorul. */
+			/* Otherwise it is a genuine reissue: keep the original start timestamp. */
 			__sync_fetch_and_add(&v->reissues, 1);
 	} else if (bpf_map_update_elem(&inflight, &key, &st, BPF_NOEXIST)) {
-		/* Harta inflight e plină -> contorizăm eroarea în observer_health. */
+		/* Inflight map is full; report the failure in observer_health. */
 		count_failure();
 	}
 	return 0;
@@ -163,7 +166,7 @@ int BPF_PROG(on_complete, struct request *rq, blk_status_t status, unsigned int 
 	struct disk_total *v;
 	__u64 now = bpf_ktime_get_ns();
 
-	/* La o finalizare parțială cererea încă există. */
+	/* On a partial completion the request is still in flight; wait for the final chunk. */
 	if (!st || bytes < BPF_CORE_READ(rq, __data_len))
 		return 0;
 	struct disk_key dev = { st->major, st->minor };

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Teste de regresie pentru observator și verificări JSON, fără modificarea workload-urilor."""
+"""Regression tests for the eBPF observer and JSON schema validation (without modifying workloads)."""
 import argparse
 import json
 import os
@@ -33,7 +33,7 @@ def validate(path):
             continue
         assert obj["syscall_latency_us"]["count"] == n, loc
         assert obj["messages"] == obj["e2e_latency_us"]["count"], loc
-        # Verificăm monotonia percentilelor și consistența contoarelor derivate.
+        # Check percentile monotonicity and consistency of derived counters.
         for key in ("syscall_latency_us", "e2e_latency_us"):
             d = obj[key]
             assert d["p50"] <= d["p95"] <= d["p99"] <= d["p999"], (loc, key)
@@ -51,7 +51,7 @@ def validate(path):
 
 
 def matrix(folder):
-    """Verificăm și conservarea totalurilor între hărțile citite separat."""
+    """Verify total conservation across independently read BPF maps."""
     samples = calls = alerts = messages = 0
     for workload in ("market-data", "cpu-intensive", "io-intensive"):
         for ipc in ("shm", "unix", "net"):
@@ -63,7 +63,7 @@ def matrix(folder):
                 assert n == sum(sum(r["syscall_counts"].values()) for r in rows), path
                 slow = sum(e["event"] == "slow_syscall" for e in events)
                 assert slow == sum(r["syscall_duration_histogram"][-1] for r in rows), path
-                # Aplicațiile de referință rulează pe câte un singur fir.
+                # Reference workloads are single-threaded.
                 for r in rows:
                     assert r["off_cpu_time_ms"] <= r["interval_s"] * 1000 + 1, path
                     assert not (r["unmatched_exits"] or r["start_failures"] or r["messages_invalid"]), path
@@ -86,7 +86,7 @@ def command(*args):
 
 
 def send_observer_signal(proc, sig=signal.SIGTERM):
-    # Observerul rulează sub sudo (root); un user normal primește PermissionError la proc.send_signal().
+    # The observer runs under sudo (root); a normal user gets PermissionError on proc.send_signal().
     if os.getuid() == 0:
         proc.send_signal(sig)
     else:
@@ -94,7 +94,7 @@ def send_observer_signal(proc, sig=signal.SIGTERM):
 
 
 def wait_ready(proc, log):
-    # Citim un fișier separat ca să nu blocăm testul în readline().
+    # Poll a separate log file so the test cannot deadlock in readline().
     until = time.monotonic() + 10
     while time.monotonic() < until and proc.poll() is None:
         if "Watching PID" in log.read_text():
@@ -103,7 +103,7 @@ def wait_ready(proc, log):
     raise RuntimeError(log.read_text())
 
 
-# Schimbul sincron prin două pipe-uri produce treziri în ambele direcții.
+# Synchronous ping-pong over two pipes generates cross-process wakeups in both directions.
 PING = """
 import os, time
 r, w = os.pipe()
@@ -124,7 +124,7 @@ time.sleep(.45)
 """
 
 
-# Test multi-thread pentru a verifica thread_start/thread_exit și curățarea hărții threads.
+# Multi-threaded test to verify thread_start/thread_exit and threads-map cleanup.
 THREADS = """
 import threading, time
 def worker():
@@ -135,7 +135,7 @@ for t in ts: t.join()
 time.sleep(.25)
 """
 
-# Test multi-PID în care copilul iese înaintea părintelui (verifică io_cache și release_resources).
+# Multi-PID test where the child exits before the parent (verifies io_cache and release_resources).
 CHILD_EXITS_FIRST = """
 import os, time
 r, w = os.pipe()
@@ -155,12 +155,12 @@ time.sleep(.25)
 
 def live_tests(folder):
     folder.mkdir(exist_ok=True, parents=True)
-    # Includem și 1e-400 (underflow ERANGE) ca să verificăm că nu devine durată infinită.
+    # Include 1e-400 (ERANGE underflow) to verify it is rejected rather than treated as infinite duration.
     for args in (["-i", "nan"], ["-d", "inf"], ["-d", "1e-400"], ["-t", "-2"], ["-a", "-1"]):
         p = sp.run(command(*args, os.getpid()), capture_output=True, timeout=5)
         assert p.returncode and b"Usage" in p.stderr, args
     with tempfile.TemporaryDirectory() as tmp:
-        # Verificăm respingerea fișierului identic pentru -o și -l.
+        # Verify rejecting identical paths for -o and -l.
         same = Path(tmp) / "same.json"
         p = sp.run(command("-o", same, "-l", same, os.getpid()), capture_output=True, timeout=5)
         assert p.returncode != 0, "same output/log must fail"
@@ -174,7 +174,7 @@ def live_tests(folder):
             ("threads", ["-b", "-f", "-i", ".1"], THREADS),
             ("io_reuse", ["-f", "-i", ".1"], CHILD_EXITS_FIRST),
         ]:
-            # Pornim numai propriul proces de test și îl eliberăm după atașare.
+            # Start our own controlled test process and release it only after attaching.
             output = folder / "wakes.json" if name == "follow" else Path(tmp) / f"{name}.json"
             target = sp.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()\n" + script],
                               stdin=sp.PIPE)
@@ -201,7 +201,7 @@ def live_tests(folder):
                     assert all(len(r["slowest_calls"]) <= 3 for r in rows)
                     assert all(r["off_cpu_time_ms"] <= r["interval_s"] * 1000 + 5 for r in rows)
                 elif name == "io_reuse":
-                    # După ieșirea copilului, I/O-ul pe resurse al părintelui nu trebuie dublat.
+                    # After the child exits, the parent's per-resource I/O must not be double-counted.
                     parent_rows = [r for r in rows if r["pid"] == target.pid]
                     pipe_reads = sum(v["read_bytes"] for r in parent_rows
                                      for v in r["io_by_resource"] if v["type"] == "pipe")
