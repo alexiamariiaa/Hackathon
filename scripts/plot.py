@@ -19,14 +19,14 @@ BUCKETS = ["<10us", "<100us", "<1ms", "<10ms", ">=10ms"]
 def load(path):
     samples, events = [], []
     with open(path) as f:
-        for line in f:
+        for num, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 o = json.loads(line)
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise ValueError(f"{path}, linia {num}: JSON invalid") from exc
             if o.get("event", "sample") == "sample":
                 samples.append(o)
             else:
@@ -42,14 +42,17 @@ def merge_hist(samples, key):
     return sorted(h.items())
 
 
-def pct(hist, p):
+def pct(hist, p, cap=None):
     total = sum(c for _, c in hist)
     if not total:
         return 0.0
-    target, cum, lo = max(1.0, p * total), 0, 0.0
+    # Estimare în interiorul clasei, limitată la domeniul acceptat de probă.
+    target, cum = p * total, 0
     for upper, c in hist:
         if cum + c >= target:
             low = upper / 2 if upper > 0.002 else 0.0
+            if cap is not None:
+                upper = min(upper, cap)
             return low + (upper - low) * (target - cum) / c
         cum += c
     return hist[-1][0]
@@ -70,11 +73,19 @@ def summarize(samples):
         sc = merge_hist(samples, "syscall_latency_histogram_us")
         e2e = merge_hist(samples, "e2e_latency_histogram_us")
         top = {}
+        # Capturile vechi au folosit pragul de 60 s și un top trunchiat.
+        cap = 300e6 if "messages_invalid" in samples[0] else 60e6
+        elapsed, series = 0.0, []
         for x in samples:
-            for t in x.get("top_syscalls", []):
-                top[t["name"]] = top.get(t["name"], 0) + t["count"]
+            elapsed += x["interval_s"]
+            series.append((elapsed, x["cpu_percent"]))
+            counts = x.get("syscall_counts")
+            if counts is None:
+                counts = {t["name"]: t["count"] for t in x.get("top_syscalls", [])}
+            for name, count in counts.items():
+                top[name] = top.get(name, 0) + count
         s.update({
-            "cpu_avg": sum(x["cpu_percent"] for x in samples) / n,
+            "cpu_avg": samples[-1]["cpu_time_ms"] / (10 * elapsed) if elapsed else 0,
             "cpu_ms": samples[-1]["cpu_time_ms"],
             "csw": sum(x["context_switches"] for x in samples),
             "invol": sum(x["involuntary_switches"] for x in samples),
@@ -86,9 +97,9 @@ def summarize(samples):
             "write_b": sum(x["write_bytes"] for x in samples),
             "msgs": sum(x["messages"] for x in samples),
             "sc_p50": pct(sc, 0.5), "sc_p99": pct(sc, 0.99),
-            "e2e_p50": pct(e2e, 0.5), "e2e_p99": pct(e2e, 0.99),
+            "e2e_p50": pct(e2e, 0.5, cap), "e2e_p99": pct(e2e, 0.99, cap),
             "top": sorted(top.items(), key=lambda kv: -kv[1])[:3],
-            "cpu_series": [x["cpu_percent"] for x in samples],
+            "cpu_series": series,
         })
     return s
 
@@ -132,7 +143,7 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
         b.append(f'<line x1="{L}" x2="{L + pw}" y1="{y:.1f}" y2="{y:.1f}" '
                  f'stroke="#ddd"/><text x="{L - 6}" y="{y + 4:.1f}" '
                  f'text-anchor="end">{t:g}</text>')
-    gw = pw / len(groups)
+    gw = pw / max(1, len(groups))
     for gi, g in enumerate(groups):
         x0 = L + gi * gw
         b.append(f'<text x="{x0 + gw / 2:.1f}" y="{T + ph + 18}" '
@@ -172,11 +183,11 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
 
 
 def line_chart(path, title, series, ylabel):
-    """series: {name: [y...]} one point per sample (second)."""
+    """Toate seriile folosesc timpul scurs, chiar când eșantioanele întârzie."""
     W, H, L, R, T, B = 760, 340, 70, 150, 40, 50
     pw, ph = W - L - R, H - T - B
-    n = max([len(v) for v in series.values()] or [1])
-    vmax = max([max(v) for v in series.values() if v] or [1]) or 1
+    end = max((x for v in series.values() for x, _ in v), default=1) or 1
+    vmax = max((y for v in series.values() for _, y in v), default=1) or 1
     top = math.ceil(vmax / 25) * 25
     b = []
     for k in range(6):
@@ -185,14 +196,17 @@ def line_chart(path, title, series, ylabel):
                  f'stroke="#ddd"/><text x="{L - 6}" y="{y + 4:.1f}" '
                  f'text-anchor="end">{top * k / 5:g}</text>')
     for si, (name, ys) in enumerate(series.items()):
-        pts = " ".join(f"{L + pw * i / max(1, n - 1):.1f},"
-                       f"{T + ph - ph * y / top:.1f}" for i, y in enumerate(ys))
+        pts = " ".join(f"{L + pw * x / end:.1f},"
+                       f"{T + ph - ph * y / top:.1f}" for x, y in ys)
         b.append(f'<polyline points="{pts}" fill="none" stroke-width="2" '
                  f'stroke="{COLORS[si % 6]}"/>')
         y = T + 10 + si * 18
         b.append(f'<rect x="{L + pw + 15}" y="{y}" width="12" height="12" '
                  f'fill="{COLORS[si % 6]}"/><text x="{L + pw + 32}" '
                  f'y="{y + 10}">{esc(name)}</text>')
+    for k in range(6):
+        b.append(f'<text x="{L + pw * k / 5:.1f}" y="{T + ph + 16}" '
+                 f'text-anchor="middle">{end * k / 5:.1f}</text>')
     b.append(f'<text x="{L + pw / 2}" y="{H - 12}" text-anchor="middle">'
              f'time (s)</text><text x="16" y="{T + ph / 2}" '
              f'text-anchor="middle" transform="rotate(-90 16 {T + ph / 2})">'
@@ -208,7 +222,11 @@ def main():
     data = {}
     for f in glob.glob(os.path.join(rdir, "*.json")):
         name = os.path.basename(f)[:-5]
-        s = summarize(load(f)[0])
+        samples, events = load(f)
+        if len({s["pid"] for s in samples}) > 1:
+            # Nu adunăm timpii cumulativi ai unor procese diferite.
+            continue
+        s = summarize(samples)
         if s:
             data[name] = s
     get = lambda w, i, r="consumer": data.get(f"{w}-{i}-{r}")

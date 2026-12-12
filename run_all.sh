@@ -1,7 +1,6 @@
 #!/bin/bash
-# Runs every workload/ipc/role combination through run.sh.
-#   TIMEOUT        per run, seconds (default 180)
-#   OBSERVER_ARGS  observer options (default: alerts for syscalls >= 10ms)
+# Rulează toate cele 18 combinații. O eroare trebuie să ajungă la apelant.
+set -euo pipefail
 cd "$(dirname "$0")"
 export PATH=$HOME/.local/bin:$PATH
 export OBSERVER_ARGS=${OBSERVER_ARGS--a 10000}
@@ -9,9 +8,8 @@ for w in market-data cpu-intensive io-intensive; do
 	for i in shm unix net; do
 		for r in consumer producer; do
 			t=${TIMEOUT:-180}
-			# cpu-intensive/shm never finishes: the producer sleeps on a
-			# futex the consumer never wakes (see REPORT.md).
-			[ "$w-$i" = cpu-intensive-shm ] && t=30
+			# Limităm cazul SHM în care mutexul poate bloca producătorul.
+			[ "$w-$i" = cpu-intensive-shm ] && t=${SHM_TIMEOUT:-30}
 			echo "== $w $i $r (timeout ${t}s)"
 			TIMEOUT=$t ./run.sh "$w" "$i" "$r" 2>&1 |
 				grep -E 'Observer output|Timeout'

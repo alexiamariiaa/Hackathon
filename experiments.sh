@@ -1,12 +1,6 @@
 #!/bin/bash
-# Bonus experiments (new test scenarios, the workloads are not modified).
-#
-#   1. Observer overhead: a syscall storm (dd bs=1) run bare, under the
-#      eBPF observer and under strace -c.
-#   2. CPU placement / contention: workloads pinned on separate CPUs, on the
-#      same CPU, and next to CPU hogs, observed through run.sh.
-#
-# Output: results/experiments/*.json, results/experiments/overhead.json
+# Comparam costul urmăririi cu strace și efectul plasării proceselor pe CPU.
+# Păstrăm rezultatele separat de cele 18 rulări obligatorii.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
@@ -29,9 +23,16 @@ stop_hogs() {
 	[ ${#hogs[@]} -eq 0 ] || kill "${hogs[@]}" 2>/dev/null || true
 	hogs=()
 }
-trap stop_hogs EXIT
+cleanup() {
+	stop_hogs
+	if [ -n "${pid:-}" ]; then
+		kill "$pid" 2>/dev/null || true
+		kill -CONT "$pid" 2>/dev/null || true
+	fi
+}
+trap cleanup EXIT
 
-# start_hogs CPU COUNT: busy loops pinned on CPU (a new "cpu-hog" workload)
+# Buclele de lucru concurează cu aplicația pe același nucleu.
 start_hogs() {
 	local i
 	for i in $(seq "$2"); do
@@ -40,7 +41,7 @@ start_hogs() {
 	done
 }
 
-# ---- 1. overhead -----------------------------------------------------------
+# Costul observării pentru apeluri scurte.
 N=${N:-400000}
 storm=(dd if=/dev/zero of=/dev/null bs=1 count="$N" status=none)
 echo "== overhead: ${storm[*]} (2*$N syscalls)"
@@ -55,18 +56,28 @@ ebpf=()
 for k in 1 2 3; do
 	bash -c 'kill -STOP $$; exec "$0" "$@"' "${storm[@]}" &
 	pid=$!
-	until [ "$(ps -o stat= -p "$pid" | cut -c1)" = T ]; do sleep 0.01; done
+	for _ in $(seq 200); do
+		[ "$(ps -o stat= -p "$pid" | cut -c1)" = T ] && break
+		sleep 0.01
+	done
+	[ "$(ps -o stat= -p "$pid" | cut -c1)" = T ] || exit 1
 	log=$exp/overhead-observer.log
-	$sudo "$obs" -o "$exp/overhead-observer-$k.json" "$pid" 2>"$log" &
+	: >"$log"
+	$sudo "$obs" "$pid" >"$exp/overhead-observer-$k.json" 2>"$log" &
 	opid=$!
-	until grep -q Watching "$log"; do sleep 0.02; done
+	for _ in $(seq 500); do
+		grep -q "^Watching PID" "$log" && break
+		kill -0 "$opid" 2>/dev/null || break
+		sleep 0.02
+	done
+	grep -q "^Watching PID" "$log" || { echo "Observer indisponibil" >&2; exit 1; }
 	s=$(now); kill -CONT "$pid"; wait "$pid"; e=$(now)
 	ebpf+=("$(elapsed "$s" "$e")")
-	wait "$opid" 2>/dev/null || true
+	pid=
+	wait "$opid"
 done
 
-# strace stops the tracee twice per syscall: it is so slow here that it runs
-# on a smaller storm; the comparison is per syscall.
+# Pentru strace micșorăm lotul și normalizăm timpii la numărul de apeluri.
 SN=${STRACE_N:-20000}
 strc=()
 for _ in 1 2 3; do
@@ -89,7 +100,7 @@ awk -v n=$((2 * N)) -v sn=$((2 * SN)) -v b="$b" -v o="$o" -v t="$t" 'BEGIN {
 	printf "\"ebpf_overhead_pct\":%.1f,\"strace_slowdown_x\":%.1f}\n", (no / nb - 1) * 100, nt / nb
 }' | tee "$exp/overhead.json"
 
-# ---- 2. CPU placement and contention ----------------------------------------
+# Comparăm nuclee separate, același nucleu și încărcare suplimentară.
 run() { # name workload ipc [env...]
 	local name=$1 w=$2 i=$3
 	shift 3

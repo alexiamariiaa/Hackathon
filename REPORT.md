@@ -2,7 +2,7 @@
 
 Observerul se atașează la un proces după PID și scrie în fiecare secundă o linie JSON cu ce face procesul din punctul de vedere al kernelului. Partea obligatorie (TODO 1-6) dă statistica de syscall-uri cerută. Bonusul adaugă scheduling, memorie, I/O, alerte cu cauza explicată și latența end-to-end a fiecărui update de piață, citită direct din consumer cu un uprobe, fără nicio modificare a workload-urilor.
 
-Toate datele de mai jos vin din `results/*.json`, generate cu `./run_all.sh` (care apelează `run.sh` pentru fiecare combinație), și din `results/experiments/`, generate cu `./experiments.sh`. Tabelul complet e în `results/summary.md`, iar graficele în `results/plots/`, generate cu `scripts/plot.py`.
+**Rezultatele actuale** sunt în [tabelul de verificare](results/verified/summary.md). [Raportul bonus](BONUS.md) explică noile sonde, testele și limitele lor. Secțiunile 3–5 de mai jos analizează capturile istorice din `results/*.json` și `results/experiments/`. Am recalculat mediile CPU și estimările de latență, păstrând capturile originale.
 
 Mediu: VM Ubuntu 26.04, kernel 7.0.0-38-generic, 2 vCPU, libbpf 1.6.3, clang 21.
 
@@ -28,10 +28,10 @@ Mediu: VM Ubuntu 26.04, kernel 7.0.0-38-generic, 2 vCPU, libbpf 1.6.3, clang 21.
 
 Statisticile sunt per-CPU, deci programele BPF incrementează fără atomice: pe un CPU nu rulează două programe în același timp pe aceeași intrare. User space-ul adună valorile tuturor CPU-urilor.
 
-Când observerul primește un singur PID (cazul din `run.sh`), câmpurile obligatorii vin exact pe acest drum (map-ul `stats` + TODO 5/6). Câmpurile de bonus sunt adăugate după ele în același obiect JSON, deci formatul cerut rămâne valid:
+Cu un singur PID și `--basic`, harta `stats` alimentează direct TODO 5 și 6. În modul extins, citim câmpurile obligatorii și histograma logaritmică din aceeași hartă per proces, `ext`. Astfel evităm decalajul dintre două citiri. Exemplu pentru câmpurile obligatorii
 
 ```json
-{"timestamp":1797065183,"pid":18633,"syscall_count":142,"syscall_errors":2,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[26,115,1,0,0], ...}
+{"timestamp":1797065893,"pid":30480,"syscall_count":142,"syscall_errors":2,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[132,7,2,1,0]}
 ```
 
 `observer --basic PID` scrie doar câmpurile obligatorii.
@@ -51,7 +51,7 @@ Alte adăugiri, toate opționale, comportamentul implicit e cel din enunț:
 
 ## 3. Rezultate
 
-Valori însumate pe toată rularea, pentru procesul observat. Coloanele de după histogramă vin din bonus.
+Valorile sunt însumate pe proces. CPU mediu se calculează împărțind timpul CPU cumulativ la durata totală a intervalelor. De exemplu, pentru CPU UNIX, 7,465 s din 14,807 s dau 50,4%. Media simplă a procentelor ar da 71%, deoarece intervalele au durate inegale. În capturile istorice, coloana de top însumează doar aparițiile în primele cinci poziții.
 
 | rulare | syscalls | <10us | <100us | <1ms | <10ms | >=10ms | CPU % mediu | context switches (involuntare) | runnable ms | blocked ms | top syscalls |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -62,11 +62,11 @@ Valori însumate pe toată rularea, pentru procesul observat. Coloanele de după
 | market-data unix producer | 152 | 135 | 15 | 0 | 1 | 1 | 1 | 107 (105) | 1.6 | 513 | sendto 100, mmap 8 |
 | market-data net producer | 151 | 97 | 50 | 2 | 1 | 1 | 1 | 104 (101) | 2.2 | 511 | sendto 100, mmap 8 |
 | cpu-intensive shm consumer | 35 | 26 | 8 | 0 | 1 | 0 | 92 | 278 (277) | 1779 | 991 | mmap 9, rt_sigaction 3 |
-| cpu-intensive unix consumer | 51 | 30 | 18 | 1 | 1 | 1 | 71 | 46 (43) | 33 | 7301 | readv 10, mmap 8 |
-| cpu-intensive net consumer | 10042 | 9610 | 398 | 15 | 17 | 2 | 86 | 180 (153) | 1084 | 28 | recvfrom 10001 |
-| cpu-intensive shm producer | 36 | 25 | 10 | 0 | 1 | 0 | 79 | 61 (59) | 365 | 0 | mmap 9, mprotect 3 |
+| cpu-intensive unix consumer | 51 | 30 | 18 | 1 | 1 | 1 | 50 | 46 (43) | 33 | 7301 | readv 10, mmap 8 |
+| cpu-intensive net consumer | 10042 | 9610 | 398 | 15 | 17 | 2 | 83 | 180 (153) | 1084 | 28 | recvfrom 10001 |
+| cpu-intensive shm producer | 36 | 25 | 10 | 0 | 1 | 0 | 78 | 61 (59) | 365 | 0 | mmap 9, mprotect 3 |
 | cpu-intensive unix producer | 57 | 35 | 19 | 1 | 1 | 1 | 93 | 38 (35) | 10 | 515 | writev 10, mmap 8 |
-| cpu-intensive net producer | 10046 | 9865 | 177 | 2 | 1 | 1 | 82 | 89 (86) | 150 | 512 | sendto 10000 |
+| cpu-intensive net producer | 10046 | 9865 | 177 | 2 | 1 | 1 | 81 | 89 (86) | 150 | 512 | sendto 10000 |
 | io-intensive shm consumer | 30747 | 1419 | 17620 | 1707 | 9908 | 93 | 22 | 14995 (1090) | 1174 | 55893 | futex 10636, write 10066, fsync 10001 |
 | io-intensive unix consumer | 30110 | 5715 | 14290 | 103 | 9954 | 48 | 19 | 17377 (187) | 2095 | 48296 | write 10066, fsync 10001, recvfrom 10001 |
 | io-intensive net consumer | 30112 | 8457 | 11593 | 60 | 9967 | 35 | 19 | 17437 (178) | 1430 | 47446 | write 10066, recvfrom 10003, fsync 10001 |
@@ -95,15 +95,15 @@ Socket-urile (`unix-sock` și `net-sock`), iar `net-sock` e pe primul loc în an
 La shm, datele se copiază prin memoria partajată mapată în ambele procese, fără niciun syscall. Kernelul intră în joc doar la sincronizare, și doar dacă e contention: `pthread_mutex` și `pthread_cond` sunt implementate cu futex, iar un lock fără contention se ia complet în user space (o instrucțiune atomică). De aici trei efecte vizibile în date:
 
 1. **Numărul de syscall-uri nu depinde de volumul de date, ci de cât așteaptă procesele unul după altul.** market-data shm: 43 de syscall-uri, toate de pornire, pentru că producerul a pus toate cele 100 de update-uri în buffer (`BUFFER_LIMIT 100`) înainte să pornească consumerul. Consumerul nu a așteptat niciodată, deci nu a făcut niciun `futex`. io-intensive shm: consumerul e lent (`fsync`), bufferul se umple, și apar 10636 + 20635 de `futex`.
-2. **Un consumer shm poate consuma CPU fără să facă syscall-uri.** În `cpu-intensive/shm` consumerul face polling: ia mutex-ul, verifică dacă e ceva nou, îl eliberează, totul în buclă. Observerul vede 92% CPU, 278 de context switch-uri, toate involuntare (preempted, nu blocked), dar doar 35 de syscall-uri în 34 de secunde. Doar statistica de syscall-uri ar spune că procesul nu face nimic. De aceea metricile de scheduling din bonus sunt necesare pentru shm.
+2. **Un consumer shm poate consuma CPU fără să facă syscall-uri.** În `cpu-intensive/shm` consumerul face polling: ia mutex-ul, verifică dacă e ceva nou, îl eliberează, totul în buclă. Observerul vede 92% CPU, 278 de comutări de context, dintre care 277 involuntare, dar doar 35 de syscall-uri în 34 de secunde. Doar statistica de syscall-uri ar spune că procesul nu face nimic. De aceea metricile de scheduling din bonus sunt necesare pentru shm.
 3. **Sincronizarea e responsabilitatea aplicației și poate fi greșită.** În `cpu-intensive/shm` mutex-ul din memoria partajată e inițializat cu `pthread_mutex_init(&cb->mutex, NULL)`, fără `PTHREAD_PROCESS_SHARED`. glibc folosește atunci futex-uri private, care sunt identificate după spațiul de adrese al procesului, așa că un wake din consumer nu ajunge la producerul care doarme. La prima rulare producerul a rămas blocat peste 10 minute în `futex_wait` (`ps` arăta `futex_do_wait`), iar consumerul se învârtea la 100% CPU fără niciun syscall. Observerul a raportat exact asta: zero syscall-uri în consumer, iar o alertă `slow_syscall` pe producer cu verdictul `blocked in futex waiting for an event`. De aceea `run_all.sh` rulează această variantă cu `TIMEOUT=30`. Workload-ul nu a fost modificat.
 
 La socket, kernelul face și transportul și sincronizarea: `recv` blochează când nu sunt date, `send` blochează când bufferul e plin. Fiecare mesaj costă cel puțin 2 syscall-uri, dar backpressure-ul e gestionat de kernel. Aici diferă și unix de net. În io-intensive, producerul unix stă blocat 58 s în `sendto` (47 de alerte `blocked in sendto`), pentru că bufferul socket-ului se umple și ține ritmul consumerului. Producerul net termină tot în sub o secundă: bufferele TCP pe loopback sunt mult mai mari, deci toate cele 10000 de mesaje intră în kernel deodată. Costul se vede în latența end-to-end (secțiunea 5.4): mesajele stau la coadă zeci de secunde.
 
 ### 4.3 Cum se schimbă histograma între cpu-intensive și io-intensive?
 
-* **cpu-intensive:** puține syscall-uri, aproape toate scurte. Consumerii unix și shm fac 35-51 de syscall-uri în total, majoritatea sub 10 us. La net, 9610 din 10042 (96%) sunt sub 10 us. Timpul procesului se duce în user space (CPU 71-92%), nu în kernel. Syscall-urile lungi rare (bucket-ul de peste 10 ms) sunt așteptarea inițială după producer: la unix, un singur `readv` blocat aproximativ 7 s cât timp producerul calcula toate valorile (alertă `blocked in readv`).
-* **io-intensive:** distribuție bimodală. Aproximativ o treime din syscall-uri (9908-9967 din 30k) sunt în bucket-ul 1-10 ms, iar 35-93 peste 10 ms: acelea sunt `fsync` (10001 apeluri, câte unul per mesaj, `SYNC_INTERVAL 1`). Restul sunt `write` în page cache și `recvfrom`, sub 100 us. CPU-ul scade la 19-22%, iar timpul blocat crește la 47-56 s: procesul doarme cât discul confirmă scrierea. Toate alertele de peste 10 ms din consumer au verdictul `blocked in fsync waiting for an event`.
+* **cpu-intensive:** puține syscall-uri, aproape toate scurte. Consumerii unix și shm fac 35-51 de syscall-uri în total, majoritatea sub 10 us. La net, 9610 din 10042 (96%) sunt sub 10 us. Timpul procesului se duce în user space (CPU 50–92%), nu în kernel. Syscall-urile lungi rare (bucket-ul de peste 10 ms) sunt așteptarea inițială după producer: la unix, un singur `readv` blocat aproximativ 7 s cât timp producerul calcula toate valorile (alertă `blocked in readv`).
+* **io-intensive:** distribuție bimodală. Aproximativ o treime din syscall-uri (9908-9967 din 30k) sunt în bucket-ul 1-10 ms, iar 35-93 peste 10 ms: acelea sunt `fsync` (10001 apeluri, câte unul per mesaj, `SYNC_INTERVAL 1`). Restul sunt `write` în page cache și `recvfrom`, sub 100 us. CPU-ul scade la 19-22%, iar timpul blocat crește la 47-56 s: procesul doarme cât discul confirmă scrierea. Din cele 176 de alerte, 175 indică blocare. În [captura UNIX, linia 23](results/io-intensive-unix-consumer.json#L23), un `fsync` de 675,7 ms a inclus 668,8 ms de așteptare pentru CPU și doar 6,0 ms de blocare.
 
 Pe scurt: la cpu-intensive histograma e concentrată în primul bucket și syscall-urile nu contează pentru performanță. La io-intensive apare un al doilea vârf în 1-10 ms, dat de `fsync`, care domină timpul total.
 
@@ -122,6 +122,8 @@ observer [options] PID [PID...]
   -a, --alert-us US    alertă cu cauza explicată pentru syscall-uri mai lente de US
   -f, --follow         urmărește și procesele copil (sched_process_fork)
   -t, --top N          câte syscall-uri în breakdown (implicit 5)
+  --profile NAME       basic, sched, memory, app sau full
+  --block              cereri de disc, grupate pe dispozitiv
   -b, --basic          doar câmpurile cerute în enunț
   -L, --live           dashboard live în terminal (stderr)
   -U, --no-uprobe      fără uprobe-ul de latență end-to-end
@@ -135,7 +137,7 @@ Cu mai multe PID-uri, ținta nu mai e o constantă `rodata`, ci un map `targets`
 
 | câmp | sursă | ce înseamnă |
 |---|---|---|
-| `syscall_latency_us` {p50,p95,p99,p999} și `syscall_latency_histogram_us` | `sys_enter`/`sys_exit`, histogramă log2 cu 40 de bucket-uri | percentile reale, interpolate în bucket |
+| `syscall_latency_us` {p50,p95,p99,p999} și `syscall_latency_histogram_us` | `sys_enter`/`sys_exit`, histogramă log2 cu 40 de bucket-uri | percentile estimate prin interpolare în clasă |
 | `top_syscalls` | `sys_exit`, map `{tgid, nr}` | breakdown per syscall: count, errors, timp total și mediu; nume generate la build din `<sys/syscall.h>` |
 | `read_bytes`, `write_bytes`, `*_operations`, `io_errors`, `io_latency_us` | `sys_exit` + map de clasificare `sc_class` | I/O prin read/recv/write/send (bytes din valoarea de retur), fsync numărat separat |
 | `cpu_time_ms`, `cpu_percent` | `tp_btf/sched_switch` | timp pe CPU, plus felia curentă a thread-urilor care rulează în momentul eșantionării |
@@ -162,15 +164,15 @@ Exemple reale din `results/`:
 {"event":"slow_syscall","syscall":"recvfrom","duration_us":997034.6,"verdict":"CPU contention: runnable but waiting for a CPU (0 preemption(s), last by kworker/1:2)"}
 ```
 
-Al doilea vine din experimentul cu CPU hogs (5.5): `recvfrom` a durat 1 s, dar nu din cauza IPC-ului: datele erau deja acolo, iar thread-ul aștepta CPU. Fără descompunere, cele două cazuri arată identic în histogramă.
+În al doilea exemplu, thread-ul a așteptat CPU timp de 980,9 ms din 997,0 ms. Numele `kworker/1:2` era rămas dintr-o preempție anterioară. Versiunea actuală omite numele când nu a existat o preempție în apel.
 
-Rezumatul alertelor din `run_all.sh`: consumerii io-intensive au 35-93 de alerte, toate `fsync` blocat. Producerul io unix are 47 de `sendto` blocate (backpressure). Producerul io shm are 81 de `futex` blocate (buffer plin).
+Printre alertele producătorilor se află 47 de apeluri `sendto` blocate la UNIX și 81 de apeluri `futex` blocate la SHM.
 
 ### 5.4 Latența end-to-end a update-urilor, fără modificarea workload-ului
 
-`PacketData` conține deja timestamp-ul `CLOCK_MONOTONIC` pus de producer, dar consumerul îl ignoră. Observerul atașează un uprobe pe `map_set(map, symbol, price)` din consumer: `symbol` e un pointer în pachetul primit, deci timestamp-ul e la un offset fix de el. Se citește cu `bpf_probe_read_user()` și se scade din `bpf_ktime_get_ns()`, care folosește același ceas. Există două layout-uri în cod: shm și unix au `timestamp` primul (offset -20), iar net folosește `#pragma pack(1)` cu `symbol` primul (offset +11). Programul îl încearcă pe primul și verifică dacă valoarea e un timestamp plauzibil (în ultimele 300 s), apoi îl încearcă pe al doilea.
+`PacketData` conține deja timestamp-ul `CLOCK_MONOTONIC` pus de producer, iar consumatorul I/O calculează și el o latență înainte de map_set. Observerul atașează un uprobe pe `map_set(map, symbol, price)` din consumer: `symbol` e un pointer în pachetul primit, deci timestamp-ul e la un offset fix de el. Se citește cu `bpf_probe_read_user()` și se scade din `bpf_ktime_get_ns()`, care folosește același ceas. Există două layout-uri în cod: shm și unix au `timestamp` primul (offset -20), iar net folosește `#pragma pack(1)` cu `symbol` primul (offset +11). Programul îl încearcă pe primul și verifică dacă valoarea e un timestamp plauzibil (în ultimele 300 s), apoi îl încearcă pe al doilea.
 
-Uprobe-ul trebuie atașat după `exec`, când executabilul e cel corect. Pentru asta, cu opțiunea `-s` (folosită de `run.sh`), pe `sched_process_exec` programul BPF oprește ținta cu `bpf_send_signal(SIGSTOP)` înainte de prima instrucțiune a noului program. User space-ul atașează uprobe-ul și trimite `SIGCONT`. Așa nu se pierde niciun mesaj, iar `messages` = 100 la market-data și 10000 la io-intensive.
+Uprobe-ul trebuie atașat după `exec`, când executabilul e cel corect. Pentru asta, cu opțiunea `-s` (folosită de `run.sh`), pe `sched_process_exec` programul BPF oprește ținta cu `bpf_send_signal(SIGSTOP)` înainte de prima instrucțiune a noului program. User space-ul atașează uprobe-ul și trimite `SIGCONT`. În rulările noi verificăm separat numărul de mesaje valide și respinse.
 
 | workload / IPC | mesaje | p50 | p99 |
 |---|---|---|---|
@@ -179,16 +181,15 @@ Uprobe-ul trebuie atașat după `exec`, când executabilul e cel corect. Pentru 
 | market-data net | 100 | 6.2 ms | 16.5 ms |
 | io-intensive shm | 10000 | 807 ms | 1071 ms |
 | io-intensive unix | 10000 | 1.07 s | 2.14 s |
-| io-intensive net | 9955 | 30 s | 68 s |
+| io-intensive net | 9955 | 30 s | ≈59,4 s |
 
 ![e2e](results/plots/e2e_latency.svg)
 
 Interpretare:
 
-* Latența măsoară de fapt timpul petrecut la coadă. Transportul în sine durează microsecunde.
-* La shm, cele aproximativ 0.8 s vin din pornire: `run.sh` pornește consumerul la 0.5 s după producer, iar producerul a umplut deja bufferul de 100 de intrări.
-* La socket-uri în market-data, producerul trimite toate cele 100 de mesaje imediat, consumerul le procesează în aproximativ 16 ms, deci ultimul mesaj așteaptă 16 ms.
-* La io-intensive net, lipsa backpressure-ului (5.2) se vede clar: producerul a pus tot în bufferul TCP, iar mesajele așteaptă după `fsync`-urile consumerului până la 68 s. Rezultatele din tabel au fost generate cu un prag de plauzibilitate de 60 s: 45 de mesaje l-au depășit și nu sunt incluse. p99 de 68 s e o interpolare în bucket-ul 34-69 s, nu o valoare măsurată: mesajele incluse au cel mult 60 s. Pragul e acum 300 s, iar mesajele respinse apar în `messages_invalid`. La unix, bufferul mai mic limitează coada la aproximativ 2 s.
+* Latența până la intrarea în `map_set` include transferul, timpul în coadă și lucrul consumatorului până în acel punct.
+* În SHM, producătorul poate umple bufferul înainte de pornirea consumatorului. Scriptul introduce intenționat o pauză de 0,5 s.
+* În captura TCP cu I/O, p99 cade în clasa 34,36–68,72 s, limitată la 60 s de filtrul vechi. Estimarea de 59,4 s presupune distribuție uniformă în partea admisă a clasei. Din captura veche nu se poate determina motivul exact pentru cele 45 de mesaje lipsă. Versiunea nouă acceptă 300 s și expune `messages_invalid`.
 
 ### 5.5 Experimente noi (`experiments.sh`)
 
@@ -198,9 +199,9 @@ Consumerul `unix` fixat pe CPU 1:
 
 | scenariu | market-data: runnable ms | market-data: e2e p99 | cpu-intensive: CPU % | cpu-intensive: runnable ms |
 |---|---|---|---|---|
-| split (producer CPU 0, consumer CPU 1) | 0.7 | 16.4 ms | 31 | 85 |
-| samecpu (amândoi pe CPU 1) | 2.2 | 16.4 ms | 43 | 856 |
-| hogs (2 bucle pe CPU 1 lângă consumer) | 4900 | 1068 ms | 21 | 16576 |
+| split (producer CPU 0, consumer CPU 1) | 0.7 | 16.4 ms | 42 | 85 |
+| samecpu (amândoi pe CPU 1) | 2.2 | 16.4 ms | 44 | 856 |
+| hogs (2 bucle pe CPU 1 lângă consumer) | 4900 | 1068 ms | 20 | 16576 |
 
 ![runq](results/plots/exp_runq.svg)
 
@@ -218,11 +219,11 @@ Workload de test: `dd if=/dev/zero of=/dev/null bs=1`, un syscall storm, cel mai
 
 ![overhead](results/plots/overhead.svg)
 
-Observerul adaugă aproximativ 1.1 us per syscall. Pe un storm de syscall-uri goale asta înseamnă +233%, dar pe workload-urile reale, unde un syscall durează zeci de microsecunde sau un `fsync` câteva milisecunde, costul e neglijabil. `strace` oprește procesul de două ori per syscall prin ptrace, iar în VM asta l-a făcut de aproximativ 2000 de ori mai lent: 40000 de syscall-uri au durat 39 s. De aceea strace a rulat pe un storm mai mic, iar comparația e per syscall. Concluzie: un tracer bazat pe ptrace schimbă comportamentul pe care îl măsoară, unul bazat pe eBPF aproape deloc.
+În acest test cu `dd`, observarea a adăugat aproximativ 1,12 µs per apel nominal (+232,7%). Comparația cu `strace` folosește un lot mai mic și include costurile de pornire. Pentru aplicația de piață am măsurat separat costul fiecărui profil în [experimentul pe consumatorul UNIX](BONUS.md).
 
 ### 5.7 Grafice și dashboard
 
-* `scripts/plot.py results` generează toate graficele SVG din acest raport și tabelul din `results/summary.md`. E doar Python standard, fără matplotlib.
+* `python3 scripts/plot.py results > results/summary.md` generează graficele istorice și tabelul centralizat. E doar Python standard, fără matplotlib.
 * `observer --live PID` afișează în terminal un tabel actualizat la fiecare interval (CPU%, p50/p99, context switches, runnable, blocked, mesaje, e2e p99) și ultimele 5 alerte.
 
 ## 6. Limitări cunoscute
@@ -230,9 +231,9 @@ Observerul adaugă aproximativ 1.1 us per syscall. Pe un storm de syscall-uri go
 * `cpu-intensive/shm` poate rămâne blocat la nesfârșit din cauza mutex-ului fără `PTHREAD_PROCESS_SHARED` (4.2). Rezultatele lui acoperă 30 s, impuse de `TIMEOUT`.
 * `rss_bytes` vine din tracepoint-ul `rss_stat`, deci se actualizează doar când kernelul schimbă contorul. Până la prima schimbare de după atașare valoarea e `null`. Valoarea de pornire ignoră partea per-CPU a contoarelor, deci poate fi ușor diferită până când kernelul raportează contorul respectiv.
 * `cpu_time_ms` include felia curentă a thread-urilor care rulează (citită din map-ul `threads`), deci un proces care nu e scos niciodată de pe CPU tot apare corect.
-* `max_ns` din breakdown-ul per syscall e actualizat fără atomice. Poate pierde rar un maxim în caz de cursă, iar contoarele rămân exacte.
+* Lista `slowest_calls` reține cel mult opt apeluri individuale pe interval. `top_syscalls` ordonează tipurile după durata totală.
 * Uprobe-ul de latență presupune layout-ul `PacketData` din workload-uri și funcția `map_set()` în binar. Dacă nu o găsește, câmpurile `messages` rămân 0, iar restul observerului merge normal.
 * Oprirea la `exec` (`-s`) folosește `SIGSTOP`/`SIGCONT` și e dezactivată implicit, pentru că modifică procesul observat. Observerul retrimite `SIGCONT` timp de 500 ms după exec. La ieșire detașează întâi programul care oprește procesele, apoi procesează evenimentele rămase și reia țintele. Dacă observerul e omorât cu `SIGKILL` exact în acel interval, ținta trebuie reluată manual cu `kill -CONT`.
-* Percentilele sunt interpolate în bucket-uri log2, deci pot diferi de valoarea reală de cel mult 2 ori.
+* Percentilele sunt estimări. Câmpul `p99_range_us` indică limitele clasei care conține p99. Ultima clasă de log2 este saturată.
 * `recvmmsg` și `sendmmsg` întorc numărul de mesaje, nu de bytes: se numără ca operații, fără bytes.
-* Fișierele din `results/` au fost generate înainte de corectarea numărării page fault-urilor și a timpului CPU la ieșirea thread-urilor, deci `page_faults` poate fi prea mare, iar `cpu_time_ms` din ultimul sample puțin prea mic. Rulați din nou `./run_all.sh` și `./experiments.sh` pentru valori actualizate.
+* Fișierele istorice din `results/*.json` au fost generate înainte de corectarea numărării page fault-urilor și a timpului CPU la ieșirea thread-urilor, deci `page_faults` poate fi prea mare, iar `cpu_time_ms` din ultimul sample puțin prea mic. Rulați din nou `./run_all.sh` și `./experiments.sh` pentru valori actualizate.

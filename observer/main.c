@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <linux/types.h>
 #include <bpf/bpf.h>
@@ -21,7 +22,7 @@
 #define DEFAULT_TOP_N 5
 #define MAX_INTERVAL_SEC 86400.0
 #define MAX_DURATION_SEC 1e9
-/* How long a target stopped on exec is resumed for, see struct target. */
+/* Perioada în care repetăm SIGCONT după exec. */
 #define RELEASE_NS (500 * 1000000ULL)
 
 static volatile sig_atomic_t stopping;
@@ -32,6 +33,7 @@ static void on_signal(int sign)
 	stopping = 1;
 }
 
+/* Acceptăm doar PID-uri pozitive, fără sufixe sau conversii parțiale. */
 static int parse_pid(const char *str, pid_t *pid)
 {
 	char *end;
@@ -46,6 +48,7 @@ static int parse_pid(const char *str, pid_t *pid)
 	return 0;
 }
 
+/* Adunăm aceleași câmpuri pentru toate nucleele, inclusiv erorile. */
 static void stats_add(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
@@ -59,6 +62,7 @@ static void stats_add(struct syscall_stats *dst,
 	dst->start_failures += src->start_failures;
 }
 
+/* Hărțile rămân cumulative. Scădem citirea precedentă doar din copie. */
 static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
@@ -81,7 +85,7 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 
 	memset(total, 0, sizeof(*total));
 
-	/* For per-CPU maps the value buffer holds one entry per possible CPU. */
+	/* Harta rezervă câte o valoare pentru fiecare CPU posibil. */
 	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
 				   (size_t)ncpus * sizeof(*percpu), 0);
 	if (err)
@@ -94,18 +98,22 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 }
 
 /* ================================================================== */
-/* Bonus: options, extended metrics, events                            */
+/* Opțiuni, metrici suplimentare și evenimente. */
 /* ================================================================== */
 
+enum profile { CORE, SCHED, MEMORY, APP, FULL };
+
 struct options {
-	double interval;	/* seconds */
-	double duration;	/* seconds, 0 = until the targets exit */
+	enum profile level;
+	bool block;
+	double interval;	/* Secunde între citiri. */
+	double duration;	/* Secunde. Zero înseamnă până ies toate procesele. */
 	const char *out_path;
 	const char *log_path;
-	int verbosity;		/* 0 quiet, 1 normal, 2 verbose */
+	int verbosity;		/* 0 minim, 1 normal, 2 detaliat. */
 	__u64 alert_us;
 	bool follow;
-	bool basic;		/* only the fields required by the task */
+	bool basic;		/* Doar câmpurile obligatorii. */
 	bool live;
 	bool no_uprobe;
 	bool stop_on_exec;
@@ -113,6 +121,7 @@ struct options {
 };
 
 static struct options opt = {
+	.level = FULL,
 	.interval = SAMPLE_INTERVAL_SEC,
 	.verbosity = 1,
 	.top_n = DEFAULT_TOP_N,
@@ -133,7 +142,7 @@ static void logmsg(int level, const char *fmt, ...)
 	fflush(diag);
 }
 
-static bool libbpf_quiet; /* expected failures, e.g. probing for map_set */
+static bool libbpf_quiet; /* Lipsa simbolului map_set este normală la producători. */
 
 static int libbpf_print(enum libbpf_print_level level, const char *fmt,
 			va_list ap)
@@ -152,30 +161,27 @@ struct target {
 	bool done;
 	bool have_prev;
 	bool uprobe_tried;
-	/*
-	 * With --stop-on-exec the BPF side stops the target with SIGSTOP. The
-	 * kernel may deliver it slightly late, after our first SIGCONT, so keep
-	 * resuming the target for a short while.
-	 */
+	/* Repetăm SIGCONT doar pentru o țintă oprită de noi la exec. */
 	__u64 release_until;
 	struct ext_stats prev;
-	__u64 prev_cpu_ns;
 	struct sc_val prev_sc[MAX_SYSCALL_NR];
-	struct bpf_link *uprobe;
+	struct bpf_link *uprobe, *retprobe;
 };
 
 static struct target targets[MAX_TARGETS];
 static int ntargets;
-static bool single_mode; /* exactly one PID, no follow: use the TODO path */
+static bool single_mode; /* Un singur PID, fără urmărirea copiilor. */
 
 static struct observer_bpf *skel;
 static int ncpus;
 static struct ext_stats *ext_percpu;
 static struct syscall_stats *stats_percpu;
+static __u64 read_errors;
 static __u32 *thread_keys;
 static struct tstate *thread_vals;
 static struct syscall_stats stats_prev;
 
+/* Ceasul monoton nu sare când se modifică ora sistemului. */
 static __u64 mono_ns(void)
 {
 	struct timespec ts;
@@ -186,6 +192,8 @@ static __u64 mono_ns(void)
 
 static const char *sc_name(__u32 nr, char *buf, size_t len)
 {
+	if (nr == MAX_SYSCALL_NR - 1)
+		return "other";
 	if (nr < sizeof(syscall_names) / sizeof(syscall_names[0]) &&
 	    syscall_names[nr])
 		return syscall_names[nr];
@@ -193,10 +201,7 @@ static const char *sc_name(__u32 nr, char *buf, size_t len)
 	return buf;
 }
 
-/*
- * Copy a kernel comm into a JSON-safe string. A process can put any bytes in
- * its name, so everything except printable ASCII is replaced.
- */
+/* Filtrăm caracterele care ar putea strica șirurile JSON. */
 static void json_comm(char *dst, const char *src)
 {
 	int i;
@@ -210,6 +215,7 @@ static void json_comm(char *dst, const char *src)
 
 #define EXT_WORDS (sizeof(struct ext_stats) / sizeof(__u64))
 
+/* ext_stats conține exclusiv valori u64 și tablouri de u64. */
 static void ext_add(struct ext_stats *dst, const struct ext_stats *src)
 {
 	__u64 *d = (__u64 *)dst;
@@ -246,28 +252,29 @@ static int read_ext(pid_t pid, struct ext_stats *total)
 	return 0;
 }
 
-/* CPU time of threads that are on a CPU right now (not yet committed). */
-static __u64 running_cpu_ns(pid_t pid, __u64 now)
+/* Adăugăm și porțiunea intervalului încă deschisă la citirea contoarelor. */
+static void add_pending(pid_t pid, __u64 now, struct ext_stats *total)
 {
 	__u32 count = bpf_map__max_entries(skel->maps.threads), token, i;
-	__u64 sum = 0;
 
-	/*
-	 * Read the map in one batch: threads exit meanwhile, and iterating with
-	 * get_next_key() starts over when the current key is deleted. ENOENT
-	 * only means that the end of the map was reached.
-	 */
 	if (bpf_map_lookup_batch(bpf_map__fd(skel->maps.threads), NULL, &token,
 				 thread_keys, thread_vals, &count, NULL) &&
-	    errno != ENOENT)
-		return 0;
+	    errno != ENOENT) {
+		read_errors++;
+		return;
+	}
 	for (i = 0; i < count; i++) {
 		const struct tstate *t = &thread_vals[i];
 
-		if (t->tgid == (__u32)pid && t->on_cpu && now > t->on_ts)
-			sum += now - t->on_ts;
+		if (t->tgid != (__u32)pid)
+			continue;
+		if (t->on_cpu && now > t->on_ts)
+			total->cpu_ns += now - t->on_ts;
+		else if (t->off_kind == OFF_RUNNABLE && now > t->runnable_ts)
+			total->runq_ns += now - t->runnable_ts;
+		else if (t->off_kind == OFF_BLOCKED && now > t->off_ts)
+			total->off_blocked_ns += now - t->off_ts;
 	}
-	return sum;
 }
 
 static __u64 hist_total(const __u64 *h)
@@ -280,8 +287,8 @@ static __u64 hist_total(const __u64 *h)
 	return n;
 }
 
-/* Percentile (0..1) of a log2 ns histogram, in microseconds. */
-static double hist_pct_us(const __u64 *h, double p)
+/* Estimăm percentila din histograma în ns și o afișăm în µs. */
+static double estimate_us(const __u64 *h, double p, double limit_ns, double *bounds)
 {
 	__u64 total = hist_total(h), cum = 0;
 	double target, lo, hi;
@@ -290,14 +297,19 @@ static double hist_pct_us(const __u64 *h, double p)
 	if (!total)
 		return 0;
 	target = p * total;
-	if (target < 1)
-		target = 1;
+	/* Interpolare în interiorul clasei, inclusiv pentru un singur element. */
 	for (b = 0; b < LOG2_BUCKETS; b++) {
 		if (!h[b])
 			continue;
 		if (cum + h[b] >= target) {
 			lo = b ? (double)(1ULL << b) : 0;
 			hi = (double)(1ULL << (b + 1));
+			if (limit_ns && hi > limit_ns)
+				hi = limit_ns;
+			if (bounds) {
+				bounds[0] = lo / 1000.0;
+				bounds[1] = hi / 1000.0;
+			}
 			return (lo + (hi - lo) * (target - cum) / h[b]) / 1000.0;
 		}
 		cum += h[b];
@@ -305,16 +317,27 @@ static double hist_pct_us(const __u64 *h, double p)
 	return (double)(1ULL << LOG2_BUCKETS) / 1000.0;
 }
 
-static void print_pcts(const char *name, const __u64 *h)
+static double hist_pct_us(const __u64 *h, double p)
 {
-	fprintf(out, ",\"%s\":{\"count\":%llu,\"p50\":%.1f,\"p95\":%.1f"
-		     ",\"p99\":%.1f,\"p999\":%.1f}",
-		name, (unsigned long long)hist_total(h), hist_pct_us(h, 0.50),
-		hist_pct_us(h, 0.95), hist_pct_us(h, 0.99),
-		hist_pct_us(h, 0.999));
+	return estimate_us(h, p, 0, NULL);
 }
 
-/* Non-empty buckets as [upper bound in us, count]. */
+static void print_pcts(const char *name, const __u64 *h)
+{
+	/* Expunem și limitele clasei pentru a evita falsa precizie în coada distribuției. */
+	double bounds[2] = {};
+	bool bounded = !strcmp(name, "e2e_latency_us") || !strcmp(name, "publish_to_recv_us");
+	double cap = bounded ? MAX_MSG_AGE_NS : 0;
+	double p99 = estimate_us(h, .99, cap, bounds);
+
+	fprintf(out, ",\"%s\":{\"count\":%llu,\"p50\":%.1f,\"p95\":%.1f"
+		     ",\"p99\":%.1f,\"p999\":%.1f,\"p99_range_us\":[%.3f,%.3f]}",
+		name, hist_total(h), estimate_us(h, .50, cap, NULL),
+		estimate_us(h, .95, cap, NULL), p99, estimate_us(h, .999, cap, NULL),
+		bounds[0], bounds[1]);
+}
+
+/* Clase nenule în formatul [limită superioară în µs, număr]. */
 static void print_hist_us(const char *name, const __u64 *h)
 {
 	bool first = true;
@@ -332,18 +355,23 @@ static void print_hist_us(const char *name, const __u64 *h)
 	fprintf(out, "]");
 }
 
+#include "metrics.h"
+
 struct sc_row {
 	__u32 nr;
 	struct sc_val v;
 };
 
+/* La egalitate folosim numărul apelului pentru o ordine reproductibilă. */
 static int cmp_sc_row(const void *a, const void *b)
 {
 	const struct sc_row *x = a, *y = b;
 
 	if (x->v.total_ns != y->v.total_ns)
 		return x->v.total_ns < y->v.total_ns ? 1 : -1;
-	return x->v.count < y->v.count ? 1 : -1;
+	if (x->v.count != y->v.count)
+		return x->v.count < y->v.count ? 1 : -1;
+	return (x->nr > y->nr) - (x->nr < y->nr);
 }
 
 static void print_top_syscalls(struct target *t)
@@ -366,12 +394,18 @@ static void print_top_syscalls(struct target *t)
 		rows[n].v.count = v.count - t->prev_sc[key.nr].count;
 		rows[n].v.errors = v.errors - t->prev_sc[key.nr].errors;
 		rows[n].v.total_ns = v.total_ns - t->prev_sc[key.nr].total_ns;
-		rows[n].v.max_ns = v.max_ns;
 		t->prev_sc[key.nr] = v;
 		if (rows[n].v.count)
 			n++;
 	}
 	qsort(rows, n, sizeof(rows[0]), cmp_sc_row);
+
+	/* Lista completă permite însumarea corectă pe toată rularea. */
+	fprintf(out, ",\"syscall_counts\":{");
+	for (i = 0; i < n; i++)
+		fprintf(out, "%s\"%s\":%llu", i ? "," : "",
+			sc_name(rows[i].nr, buf, sizeof(buf)), rows[i].v.count);
+	fprintf(out, "}");
 
 	fprintf(out, ",\"top_syscalls\":[");
 	for (i = 0; i < n && i < opt.top_n; i++)
@@ -393,12 +427,13 @@ static void print_rss(pid_t pid)
 
 	if (bpf_map__lookup_elem(skel->maps.rss, &key, sizeof(key), &r,
 				 sizeof(r), 0)) {
-		fprintf(out, ",\"rss_bytes\":null");
+		fprintf(out, ",\"rss_bytes\":null,\"rss_complete\":false");
 		return;
 	}
-	/* file + anon + shmem; the tracepoint reports bytes */
+	/* RSS include pagini de fișier, anonime și partajate. Excludem swap. */
 	bytes = r.member[0] + r.member[1] + r.member[3];
-	fprintf(out, ",\"rss_bytes\":%lld", bytes);
+	fprintf(out, ",\"rss_bytes\":%lld,\"rss_complete\":%s", bytes,
+		(r.seen & 11) == 11 ? "true" : "false");
 }
 
 static void print_sample(pid_t pid, const struct syscall_stats *s)
@@ -446,17 +481,30 @@ static void sample_target(struct target *t, double wall_s, __u64 now)
 	double cpu_pct;
 	int b;
 
-	if (read_ext(t->pid, &e)) {
+	memset(&e, 0, sizeof(e));
+	if (!skel->rodata->basic_only && read_ext(t->pid, &e)) {
+		read_errors++;
 		logmsg(1, "observer: cannot read stats for %d\n", t->pid);
 		return;
+	}
+	if (!opt.basic) {
+		add_pending(t->pid, now, &e);
+		/* Hărțile se citesc separat. O comutare între citiri nu trebuie să dea delta negativă. */
+		if (e.cpu_ns < t->prev.cpu_ns)
+			e.cpu_ns = t->prev.cpu_ns;
+		if (e.runq_ns < t->prev.runq_ns)
+			e.runq_ns = t->prev.runq_ns;
+		if (e.off_blocked_ns < t->prev.off_blocked_ns)
+			e.off_blocked_ns = t->prev.off_blocked_ns;
 	}
 	d = e;
 	if (t->have_prev)
 		ext_sub(&d, &t->prev);
 
-	if (single_mode) {
-		/* the required path: global per-CPU stats map */
+	if (single_mode && opt.basic) {
+		/* În modul simplu citim harta obligatorie, câte o valoare per CPU. */
 		if (read_totals(skel->maps.stats, stats_percpu, ncpus, &cur)) {
+			read_errors++;
 			logmsg(1, "observer: cannot read stats\n");
 			return;
 		}
@@ -472,19 +520,15 @@ static void sample_target(struct target *t, double wall_s, __u64 now)
 		base.start_failures = d.sc_start_failures;
 	}
 
-	cpu_total = e.cpu_ns + running_cpu_ns(t->pid, now);
-	/*
-	 * A thread switched out between the two reads above is in neither of
-	 * them. Never go backwards; the next sample catches up.
-	 */
-	if (cpu_total < t->prev_cpu_ns)
-		cpu_total = t->prev_cpu_ns;
-	cpu_delta = cpu_total - t->prev_cpu_ns;
+	cpu_total = e.cpu_ns;
+	cpu_delta = d.cpu_ns;
 	cpu_pct = wall_s > 0 ? cpu_delta / 1e9 / wall_s * 100.0 : 0;
 
 	print_sample(t->pid, &base);
 	if (!opt.basic) {
-		fprintf(out, ",\"event\":\"sample\",\"interval_s\":%.3f", wall_s);
+		fprintf(out, ",\"event\":\"sample\",\"interval_s\":%.6f", wall_s);
+		fprintf(out, ",\"probe_returns\":%llu", d.probe_returns);
+		print_details(t, &d);
 		print_pcts("syscall_latency_us", d.sc_log2);
 		print_hist_us("syscall_latency_histogram_us", d.sc_log2);
 		print_top_syscalls(t);
@@ -556,11 +600,10 @@ static void sample_target(struct target *t, double wall_s, __u64 now)
 		r->msgs = d.msgs;
 		r->runq_ms = d.runq_ns / 1e6;
 		r->blocked_ms = d.off_blocked_ns / 1e6;
-		r->e2e_p99 = hist_pct_us(d.e2e_log2, 0.99);
+		r->e2e_p99 = estimate_us(d.e2e_log2, .99, MAX_MSG_AGE_NS, NULL);
 	}
 
 	t->prev = e;
-	t->prev_cpu_ns = cpu_total;
 	t->have_prev = true;
 }
 
@@ -599,10 +642,7 @@ static bool pid_exists(pid_t pid)
 	return kill(pid, 0) == 0 || errno == EPERM;
 }
 
-/*
- * The BPF side removes a process from the targets map when its last thread
- * exits. kill() alone is not enough: it also succeeds for zombies.
- */
+/* Un proces zombie încă răspunde la kill(pid, 0). Verificăm și harta din kernel. */
 static bool target_alive(pid_t pid)
 {
 	__u32 key = pid;
@@ -612,6 +652,7 @@ static bool target_alive(pid_t pid)
 				     &val, sizeof(val), 0) && pid_exists(pid);
 }
 
+/* Calea executabilului este necesară pentru simbol, nu pentru colectarea metricilor. */
 static void attach_uprobe(struct target *t)
 {
 	LIBBPF_OPTS(bpf_uprobe_opts, uo, .func_name = "map_set");
@@ -626,10 +667,17 @@ static void attach_uprobe(struct target *t)
 	if (n <= 0)
 		return;
 	path[n] = '\0';
-	bpf_link__destroy(t->uprobe); /* previous image, after an exec */
+	bpf_link__destroy(t->uprobe);
+	bpf_link__destroy(t->retprobe);
+	t->retprobe = NULL;
 	libbpf_quiet = true;
 	t->uprobe = bpf_program__attach_uprobe_opts(skel->progs.on_map_set,
 						    t->pid, path, 0, &uo);
+	if (t->uprobe) {
+		uo.retprobe = true;
+		t->retprobe = bpf_program__attach_uprobe_opts(skel->progs.on_map_return,
+								 t->pid, path, 0, &uo);
+	}
 	libbpf_quiet = false;
 	if (!t->uprobe)
 		logmsg(2, "observer: no map_set() in %s, no e2e latency for %d\n",
@@ -638,7 +686,7 @@ static void attach_uprobe(struct target *t)
 		logmsg(2, "observer: e2e latency uprobe on %s:map_set\n", path);
 }
 
-/* Start reporting a process; returns NULL if there is no free slot. */
+/* Rezervăm un loc pentru PID fără să dublăm țintele. */
 static struct target *add_target(pid_t pid)
 {
 	struct target *t;
@@ -655,7 +703,7 @@ static struct target *add_target(pid_t pid)
 	return t;
 }
 
-/* Tell the BPF side to observe a process given on the command line. */
+/* Înregistrăm în kernel un PID primit din linia de comandă. */
 static int track_pid(pid_t pid)
 {
 	__u32 key = pid;
@@ -665,13 +713,14 @@ static int track_pid(pid_t pid)
 				    sizeof(one), BPF_ANY);
 }
 
-/* Drop everything the BPF side keeps for a process. */
+/* Eliberăm contoarele după ultimul eșantion. */
 static void forget_pid(pid_t pid)
 {
 	int fd = bpf_map__fd(skel->maps.per_syscall);
 	struct sc_key sc = { .tgid = pid };
 	__u32 key = pid;
 
+	release_resources(pid);
 	bpf_map__delete_elem(skel->maps.targets, &key, sizeof(key), 0);
 	bpf_map__delete_elem(skel->maps.ext, &key, sizeof(key), 0);
 	bpf_map__delete_elem(skel->maps.rss, &key, sizeof(key), 0);
@@ -679,7 +728,7 @@ static void forget_pid(pid_t pid)
 		bpf_map_delete_elem(fd, &sc);
 }
 
-/* Free the slots of the processes that reported their last interval. */
+/* Compactăm lista ca să putem urmări alți copii. */
 static void remove_done_targets(void)
 {
 	int i, kept = 0;
@@ -687,6 +736,7 @@ static void remove_done_targets(void)
 	for (i = 0; i < ntargets; i++) {
 		if (targets[i].done) {
 			bpf_link__destroy(targets[i].uprobe);
+			bpf_link__destroy(targets[i].retprobe);
 			forget_pid(targets[i].pid);
 			continue;
 		}
@@ -720,11 +770,7 @@ static void warn_unfollowed(void)
 	reported = failures;
 }
 
-/*
- * Let go of every target stopped by --stop-on-exec. No new process may be
- * stopped once we stop listening, so the order matters: detach the program
- * that stops them, handle the events it already sent, resume the targets.
- */
+/* Întâi detașăm sonda de oprire, apoi reluăm procesele rămase. */
 static void release_stopped_targets(struct ring_buffer *rb)
 {
 	bool pending;
@@ -735,7 +781,7 @@ static void release_stopped_targets(struct ring_buffer *rb)
 	bpf_link__destroy(skel->links.on_exec);
 	skel->links.on_exec = NULL;
 	do {
-		usleep(10000); /* also lets a running on_exec() finish */
+		usleep(10000); /* Așteptăm și execuțiile on_exec deja începute. */
 		ring_buffer__consume(rb);
 		pending = false;
 		for (i = 0; i < ntargets; i++) {
@@ -747,6 +793,7 @@ static void release_stopped_targets(struct ring_buffer *rb)
 	} while (pending);
 }
 
+/* Oferim o interpretare a componentei dominante, nu o dovadă a cauzei. */
 static const char *verdict(const struct event *e, char *buf, size_t len)
 {
 	__u64 on_cpu = e->dur_ns > e->blocked_ns + e->runq_ns ?
@@ -754,11 +801,13 @@ static const char *verdict(const struct event *e, char *buf, size_t len)
 	char culprit[COMM_LEN], nb[32];
 
 	json_comm(culprit, e->culprit);
-	if (e->runq_ns >= e->blocked_ns && e->runq_ns >= on_cpu)
-		snprintf(buf, len, "CPU contention: runnable but waiting for "
-				   "a CPU (%u preemption(s), last by %s)",
-			 e->preemptions, culprit[0] ? culprit : "?");
-	else if (e->blocked_ns >= on_cpu)
+	if (e->runq_ns >= e->blocked_ns && e->runq_ns >= on_cpu) {
+		if (e->preemptions && culprit[0])
+			snprintf(buf, len, "CPU contention (%u preemptions, last switch to %s)",
+				 e->preemptions, culprit);
+		else
+			snprintf(buf, len, "CPU contention: runnable after wakeup");
+	} else if (e->blocked_ns >= on_cpu)
 		snprintf(buf, len, "blocked in %s waiting for an event "
 				   "(I/O, lock or IPC peer)",
 			 sc_name(e->sc_nr, nb, sizeof(nb)));
@@ -771,12 +820,13 @@ static const char *verdict(const struct event *e, char *buf, size_t len)
 	if (e->migrations) {
 		size_t l = strlen(buf);
 
-		snprintf(buf + l, len - l, "; migrated %u time(s) (cold cache)",
+		snprintf(buf + l, len - l, "; migrated %u time(s)",
 			 e->migrations);
 	}
 	return buf;
 }
 
+/* Evenimentele individuale circulă separat de contoarele periodice. */
 static int on_event(void *ctx, void *data, size_t size)
 {
 	const struct event *e = data;
@@ -786,6 +836,15 @@ static int on_event(void *ctx, void *data, size_t size)
 	(void)ctx;
 	if (size < sizeof(*e))
 		return 0;
+	if (opt.basic) {
+		if (e->type == EV_PROCESS_START && !add_target(e->tgid))
+			forget_pid(e->tgid);
+		return 0;
+	}
+	if (e->type == EV_WAKE) {
+		add_wake(e);
+		return 0;
+	}
 	json_comm(comm, e->comm);
 
 	switch (e->type) {
@@ -809,7 +868,7 @@ static int on_event(void *ctx, void *data, size_t size)
 			logmsg(1, "observer: no free slot for child %u\n", e->tgid);
 			forget_pid(e->tgid);
 		}
-		/* the child exec()s later; its uprobe is attached lazily */
+		/* Pentru un copil fără exec încercăm atașarea la prima citire. */
 		break;
 	case EV_EXEC:
 		fprintf(out, "{\"timestamp\":%lld,\"event\":\"exec\",\"pid\":%u"
@@ -818,7 +877,7 @@ static int on_event(void *ctx, void *data, size_t size)
 		t = find_target(e->tgid);
 		if (t)
 			attach_uprobe(t);
-		/* resume it even if we have no slot for it */
+		/* Reluăm procesul chiar dacă lista de ținte s-a umplut. */
 		if (e->stopped) {
 			kill((pid_t)e->tgid, SIGCONT);
 			if (t)
@@ -859,6 +918,7 @@ static int on_event(void *ctx, void *data, size_t size)
 	return 0;
 }
 
+/* Numerele apelurilor diferă între arhitecturi. Asocierea se face după nume. */
 static void fill_sc_class(void)
 {
 	static const char *const rd[] = { "read", "readv", "pread64",
@@ -887,6 +947,8 @@ static void fill_sc_class(void)
 			cls = SC_READ_MSGS;
 		if (!strcmp(syscall_names[i], "sendmmsg"))
 			cls = SC_WRITE_MSGS;
+		if (!strcmp(syscall_names[i], "recvfrom") || !strcmp(syscall_names[i], "recvmsg"))
+			cls = SC_RECV;
 		if (cls != SC_OTHER)
 			bpf_map__update_elem(skel->maps.sc_class, &key,
 					     sizeof(key), &cls, sizeof(cls),
@@ -894,7 +956,7 @@ static void fill_sc_class(void)
 	}
 }
 
-/* Open, load and attach; retry without optional programs if needed. */
+/* La nevoie, repetăm încărcarea fără sondele opționale. */
 static int setup_bpf(pid_t first_pid, bool optional)
 {
 	int err;
@@ -905,11 +967,37 @@ static int setup_bpf(pid_t first_pid, bool optional)
 		return -1;
 	}
 	skel->rodata->target_tgid = first_pid;
+	if (!opt.no_uprobe) {
+		for (size_t i = 0; i < sizeof(syscall_names) / sizeof(*syscall_names); i++)
+			if (syscall_names[i] && !strcmp(syscall_names[i], "uretprobe"))
+				skel->rodata->return_nr = i;
+	}
 	skel->rodata->alert_ns = opt.alert_us * 1000ULL;
 	skel->rodata->follow_children = opt.follow;
 	skel->rodata->stop_on_exec = opt.stop_on_exec;
 	skel->rodata->page_size = sysconf(_SC_PAGESIZE);
-	if (!optional) {
+	/* Modul simplu pe un PID folosește doar cele trei programe obligatorii. */
+	skel->rodata->basic_only = opt.basic && single_mode;
+	skel->rodata->collect_details = opt.level >= APP;
+	memory_active = optional && opt.level >= MEMORY;
+	disk_active = opt.block && optional;
+	if (!disk_active) {
+		bpf_program__set_autoload(skel->progs.on_issue, false);
+		bpf_program__set_autoload(skel->progs.on_complete, false);
+	}
+	if (opt.no_uprobe) {
+		bpf_program__set_autoload(skel->progs.on_map_set, false);
+		bpf_program__set_autoload(skel->progs.on_map_return, false);
+	}
+	if (opt.basic) {
+		bpf_program__set_autoload(skel->progs.on_switch, false);
+		bpf_program__set_autoload(skel->progs.on_migrate, false);
+		bpf_program__set_autoload(skel->progs.on_wakeup, false);
+		bpf_program__set_autoload(skel->progs.on_wakeup_new, false);
+		bpf_program__set_autoload(skel->progs.on_exec, false);
+		bpf_program__set_autoload(skel->progs.on_fork, opt.follow);
+	}
+	if (!memory_active) {
 		bpf_program__set_autoload(skel->progs.on_fault_enter, false);
 		bpf_program__set_autoload(skel->progs.on_fault_exit, false);
 		bpf_program__set_autoload(skel->progs.on_rss_stat, false);
@@ -936,7 +1024,9 @@ static void usage(const char *prog)
 		"  -l, --log FILE       diagnostics log (default stderr)\n"
 		"  -a, --alert-us US    report syscalls slower than US with root cause\n"
 		"  -f, --follow         also observe child processes\n"
-		"  -t, --top N          per-syscall breakdown size (default %d)\n"
+		"  -t, --top N          syscall types (default %d), individual calls capped at 8\n"
+		"  --profile NAME       basic, sched, memory, app, full (default)\n"
+		"  --block              include device-wide block I/O events\n"
 		"  -b, --basic          print only the required fields\n"
 		"  -L, --live           live dashboard on stderr\n"
 		"  -U, --no-uprobe      no end-to-end market latency uprobe\n"
@@ -947,7 +1037,7 @@ static void usage(const char *prog)
 		prog, DEFAULT_TOP_N);
 }
 
-/* Parse a number in [min, max]; also rejects nan, inf and empty strings. */
+/* Intervalul închis exclude NaN și infinit. */
 static int parse_double(const char *str, double min, double max, double *val)
 {
 	char *end;
@@ -972,6 +1062,8 @@ static int parse_long(const char *str, long min, long max, long *val)
 static int parse_args(int argc, char **argv)
 {
 	static const struct option lopts[] = {
+		{ "block", no_argument, NULL, 1000 },
+		{ "profile", required_argument, NULL, 1001 },
 		{ "interval", required_argument, NULL, 'i' },
 		{ "duration", required_argument, NULL, 'd' },
 		{ "output", required_argument, NULL, 'o' },
@@ -994,6 +1086,21 @@ static int parse_args(int argc, char **argv)
 	while ((c = getopt_long(argc, argv, "i:d:o:l:a:ft:bLUsvqh", lopts,
 				NULL)) != -1) {
 		switch (c) {
+		case 1000:
+			opt.block = true;
+			break;
+		case 1001: {
+			static const char *profiles[] = {"basic", "sched", "memory", "app", "full"};
+			int i;
+
+			for (i = CORE; i <= FULL; i++)
+				if (!strcmp(profiles[i], optarg))
+					break;
+			if (i > FULL)
+				return -1;
+			opt.level = i;
+			break;
+		}
 		case 'i':
 			if (parse_double(optarg, 0.05, MAX_INTERVAL_SEC,
 					 &opt.interval))
@@ -1045,13 +1152,26 @@ static int parse_args(int argc, char **argv)
 			return -1;
 		}
 	}
+	if (opt.basic)
+		opt.level = CORE;
+	opt.basic = opt.level == CORE;
+	if (opt.level < APP)
+		opt.no_uprobe = true;
+	if (opt.no_uprobe)
+		opt.stop_on_exec = false;
+	if (opt.basic) {
+		opt.block = false;
+		opt.live = false;
+	}
+	if (opt.level < FULL)
+		opt.alert_us = 0;
 	return optind < argc ? 0 : -1;
 }
 
 int main(int argc, char **argv)
 {
 	struct ring_buffer *rb = NULL;
-	__u64 start, last, deadline, now;
+	__u64 start, last, deadline, now, end, period;
 	int ret = 1, err, i;
 	pid_t pid;
 
@@ -1059,14 +1179,6 @@ int main(int argc, char **argv)
 	diag = stderr;
 	if (parse_args(argc, argv)) {
 		usage(argv[0]);
-		return 1;
-	}
-	if (opt.out_path && !(out = fopen(opt.out_path, "w"))) {
-		perror(opt.out_path);
-		return 1;
-	}
-	if (opt.log_path && !(diag = fopen(opt.log_path, "w"))) {
-		perror(opt.log_path);
 		return 1;
 	}
 	libbpf_set_print(libbpf_print);
@@ -1088,7 +1200,7 @@ int main(int argc, char **argv)
 		logmsg(0, "Too many processes (at most %d)\n", MAX_TARGETS);
 		goto out;
 	}
-	/* from the last to the first, so that pid ends up as the first one */
+	/* Parcurgem invers ca să rămână în pid prima țintă. */
 	for (i = argc - 1; i >= optind; i--) {
 		if (parse_pid(argv[i], &pid)) {
 			usage(argv[0]);
@@ -1100,15 +1212,30 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/*
-	 * Handled before anything is attached: whatever ends the observer, the
-	 * targets must be released. SIGPIPE: the reader of our output is gone.
-	 */
+	/* Instalăm semnalele înainte de atașare pentru a putea elibera țintele. */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
 	signal(SIGPIPE, on_signal);
 
+	/* Validăm PID-urile înainte de a deschide fișierele în modul de scriere. */
+	struct stat out_stat, log_stat;
+	if (opt.out_path && opt.log_path &&
+	    (!strcmp(opt.out_path, opt.log_path) ||
+	     (!stat(opt.out_path, &out_stat) && !stat(opt.log_path, &log_stat) &&
+	      out_stat.st_dev == log_stat.st_dev && out_stat.st_ino == log_stat.st_ino))) {
+		logmsg(0, "Output and log must be distinct\n");
+		goto out;
+	}
+	if (opt.out_path && !(out = fopen(opt.out_path, "w"))) {
+		perror(opt.out_path);
+		goto out;
+	}
+	if (opt.log_path && !(diag = fopen(opt.log_path, "w"))) {
+		perror(opt.log_path);
+		goto out;
+	}
+	single_mode = argc - optind == 1 && !opt.follow;
 	err = setup_bpf(pid, true);
 	if (err) {
 		logmsg(1, "observer: optional probes unavailable (%s), "
@@ -1120,7 +1247,11 @@ int main(int argc, char **argv)
 		       strerror(-err));
 		goto out;
 	}
-	fill_sc_class();
+	if (opt.level >= APP)
+		fill_sc_class();
+	slow_cpu = calloc(ncpus, sizeof(*slow_cpu));
+	if (!slow_cpu)
+		goto out;
 
 	thread_keys = calloc(bpf_map__max_entries(skel->maps.threads),
 			     sizeof(*thread_keys));
@@ -1142,7 +1273,7 @@ int main(int argc, char **argv)
 		struct target *t;
 
 		if (parse_pid(argv[i], &pid))
-			goto out; /* checked above */
+			goto out; /* Validat anterior. */
 		t = add_target(pid);
 		if (!t || track_pid(pid)) {
 			logmsg(0, "Cannot observe process %d\n", pid);
@@ -1150,20 +1281,22 @@ int main(int argc, char **argv)
 		}
 		attach_uprobe(t);
 	}
-	single_mode = ntargets == 1 && !opt.follow;
 
-	/* run.sh waits for this line: the programs are attached now */
+	/* Acesta este semnalul de pornire așteptat de run.sh. */
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", targets[0].pid);
 	for (i = 1; i < ntargets; i++)
 		logmsg(1, "Watching PID %d\n", targets[i].pid);
 
 	start = last = mono_ns();
-	deadline = start + (__u64)(opt.interval * 1e9);
-	while (!stopping) {
+	period = (__u64)(opt.interval * 1e9);
+	deadline = start + period;
+	end = opt.duration ? start + (__u64)(opt.duration * 1e9) : ~0ULL;
+	for (;;) {
 		long wait_ms;
+		__u64 next = deadline < end ? deadline : end;
 
 		now = mono_ns();
-		wait_ms = deadline > now ? (long)((deadline - now) / 1000000) : 0;
+		wait_ms = !stopping && next > now ? (long)((next - now + 999999) / 1000000) : 0;
 		for (i = 0; i < ntargets; i++) {
 			if (targets[i].release_until > now) {
 				kill(targets[i].pid, SIGCONT);
@@ -1175,26 +1308,34 @@ int main(int argc, char **argv)
 		if (err < 0 && err != -EINTR) {
 			logmsg(0, "ring buffer poll failed: %s\n",
 			       strerror(-err));
-			break;
+			goto out;
 		}
-		if (stopping)
-			break; /* don't emit a partial interval */
 		now = mono_ns();
-		if (now < deadline)
+		if (!stopping && now < next)
 			continue;
 
-		ring_buffer__consume(rb);
+		/* La semnal sau expirare păstrăm și ultimul interval incomplet. */
+		partial = now < deadline;
+		late_ms = now > next ? (now - next) / 1e6 : 0;
+		sample_epoch = skel->bss->epoch++;
+		if (ring_buffer__consume(rb) < 0)
+			goto out;
 		warn_unfollowed();
 		for (i = 0; i < ntargets; i++) {
 			struct target *t = &targets[i];
-			/* checked first: the last sample must be complete */
+			/* Verificăm întâi dacă acesta va fi ultimul eșantion. */
 			bool alive = target_alive(t->pid);
 
 			if (alive && !t->uprobe_tried)
-				attach_uprobe(t); /* forked without exec() */
+				attach_uprobe(t); /* Copil creat fără exec. */
 			sample_target(t, (now - last) / 1e9, now);
 			t->done = !alive;
 		}
+		edge_count = 0;
+		if (disk_active)
+			print_disks((now - last) / 1e9);
+		if (fflush(out) || ferror(out))
+			goto out;
 		remove_done_targets();
 		if (opt.live)
 			draw_live();
@@ -1204,22 +1345,25 @@ int main(int argc, char **argv)
 			deadline = now + (__u64)(opt.interval * 1e9);
 
 		if (!ntargets)
-			ring_buffer__consume(rb); /* children that just started */
+			ring_buffer__consume(rb); /* Un copil poate apărea în timpul citirii. */
 		if (!ntargets) {
 			logmsg(1, "observer: all targets exited\n");
 			break;
 		}
-		if (opt.duration > 0 && now - start >= opt.duration * 1e9)
+		if (stopping || now >= end)
 			break;
 	}
-	ret = 0;
+	ret = read_errors ? 1 : 0;
 
 out:
 	if (rb)
 		release_stopped_targets(rb);
 	ring_buffer__free(rb);
-	for (i = 0; i < ntargets; i++)
+	for (i = 0; i < ntargets; i++) {
 		bpf_link__destroy(targets[i].uprobe);
+		bpf_link__destroy(targets[i].retprobe);
+	}
+	free(slow_cpu);
 	observer_bpf__destroy(skel);
 	free(stats_percpu);
 	free(ext_percpu);

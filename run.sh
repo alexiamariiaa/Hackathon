@@ -1,21 +1,9 @@
 #!/bin/bash
-# Usage: ./run.sh <workload> <ipc> [role]
-#   workload: market-data | cpu-intensive | io-intensive
-#   ipc:      shm | unix | net
-#   role:     consumer (default) | producer
-# Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
-#
-# Environment:
-#   TIMEOUT=<sec>  stop the workload after <sec> seconds (default: 0 = wait
-#                  until both processes exit). Useful for workloads that
-#                  never finish (e.g. a lost wakeup in cpu-intensive/shm).
-#   OBSERVER_ARGS  extra observer options, e.g. "-a 2000" for slow-syscall
-#                  alerts. RESULT_SUFFIX=-x writes results/<...>-x.json.
-#   CPU_PRODUCER, CPU_CONSUMER  pin a process to a CPU list (taskset -c)
-#
-# The observed process is started stopped (SIGSTOP) and resumed only after
-# the observer has attached, so short workloads are observed from their
-# first system call instead of being missed entirely.
+# Utilizare: ./run.sh <workload> <ipc> [consumer|producer]
+# TIMEOUT limitează rularea. Zero așteaptă terminarea ambelor procese.
+# OBSERVER_ARGS adaugă opțiuni. RESULT_SUFFIX păstrează capturile anterioare.
+# CPU_PRODUCER și CPU_CONSUMER fixează procesele pe nucleele alese.
+# Pornim ținta oprită ca să putem măsura și aplicațiile foarte scurte.
 
 set -euo pipefail
 
@@ -54,6 +42,7 @@ sudo=sudo
 
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
+export PATH="$HOME/.local/bin:$PATH"
 bazel build //... >/dev/null
 
 bin=$root/bazel-bin
@@ -64,49 +53,60 @@ mkdir -p "$root/results"
 pids=()
 cleanup() {
 	kill "${pids[@]}" 2>/dev/null || true
-	# a stopped process would keep its SIGTERM pending forever
+	# Un proces oprit trebuie reluat pentru a primi SIGTERM.
 	kill -CONT "${pids[@]}" 2>/dev/null || true
 	wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
-# Optional CPU pinning (taskset exec()s, so the PID is kept).
+# taskset păstrează PID-ul la exec.
 pin() {
 	if [ -n "${1:-}" ]; then
 		echo taskset -c "$1"
 	fi
 }
 
-# Start a binary stopped; it keeps the same PID once resumed (exec).
+# Procesul va continua cu exec după atașarea sondelor.
 start_stopped() {
 	# shellcheck disable=SC2046
 	$(pin "${2:-}") bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
 }
 
-# Attach the observer to $1, wait until its programs are attached, resume $1.
+# Reluăm ținta doar după confirmarea că sondele sunt active.
 observe_and_resume() {
 	local target=$1 i
 
-	# wait until the wrapper has actually stopped itself
+	# Verificăm starea înainte de a porni observerul.
 	for i in $(seq 100); do
 		[ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" = T ] && break
 		sleep 0.01
 	done
 
+	if [ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" != T ]; then
+		echo "Procesul nu a intrat în starea oprită" >&2
+		exit 1
+	fi
 	: >"$log"
-	# -s: the wrapper exec()s the workload; hold it until the uprobe is ready
-	# shellcheck disable=SC2086 # OBSERVER_ARGS is a list of options
-	$sudo "$bin/observer/observer" -s ${OBSERVER_ARGS:-} "$target" \
+	# -s ține noul executabil oprit până se atașează uprobe.
+	local -a extra
+	read -r -a extra <<<"${OBSERVER_ARGS:-}"
+	$sudo "$bin/observer/observer" -s "${extra[@]}" "$target" \
 		>"$out" 2>"$log" &
-	pids+=("$!")
+	observer_pid=$!
+	pids+=("$observer_pid")
 	for i in $(seq 500); do
-		grep -q Watching "$log" && break
+		grep -q "^Watching PID " "$log" && break
+		kill -0 "$observer_pid" 2>/dev/null || break
 		sleep 0.02
 	done
+	if ! grep -q "^Watching PID " "$log"; then
+		echo "Observerul nu a pornit. Vezi $log" >&2
+		exit 1
+	fi
 	kill -CONT "$target"
 }
 
-# Workloads open their input files relative to the variant directory.
+# Fișierele de intrare sunt deschise relativ la directorul variantei.
 cd "$root/$workload/$dir"
 
 producer_bin=$bin/$workload/$prefix-$ipc-producer
@@ -137,15 +137,23 @@ else
 	observe_and_resume "$consumer"
 fi
 
+timed_out=0
 start=$SECONDS
 while kill -0 "$consumer" 2>/dev/null || kill -0 "$producer" 2>/dev/null; do
 	if [ "$timeout_s" -gt 0 ] && [ $((SECONDS - start)) -ge "$timeout_s" ]; then
 		echo "Timeout after ${timeout_s}s, stopping the workload" >&2
+		kill "$consumer" "$producer" 2>/dev/null || true
+		timed_out=1
 		break
 	fi
 	sleep 0.2
 done
-# Let the observer emit the last interval.
-sleep 1.5
+# Așteptăm ultimul eșantion chiar și când intervalul depășește o secundă.
+if [ "$timed_out" = 0 ]; then
+	wait "$producer"
+	wait "$consumer"
+fi
+wait "$observer_pid"
+test -s "$out"
 
-echo "Observer output: $out ($(wc -l <"$out") samples)"
+echo "Observer output: $out ($(wc -l <"$out") records)"

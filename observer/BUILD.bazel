@@ -20,6 +20,7 @@ genrule(
     name = "observer_bpf_o",
     srcs = [
         "observer.bpf.c",
+        "metrics.bpf.h",
         "observer.h",
         ":vmlinux_h",
     ],
@@ -61,6 +62,7 @@ cc_binary(
     name = "observer",
     srcs = [
         "main.c",
+        "metrics.h",
         "observer.h",
     ],
     copts = [

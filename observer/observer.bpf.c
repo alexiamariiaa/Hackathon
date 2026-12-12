@@ -8,34 +8,35 @@
 #define NSEC_PER_MSEC 1000000ULL
 #define NSEC_PER_SEC 1000000000ULL
 
-/* TASK_RUNNING: a task switched out in this state was preempted. */
+/* Firul poate rula din nou fără să aștepte o trezire. */
 #define TASK_RUNNING_STATE 0
-/* TASK_DEAD: the last switch-out of an exiting thread. */
+/* Ultima ieșire de pe CPU a unui fir terminat. */
 #define TASK_DEAD_STATE 0x80
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-/* Kept for compatibility; the observed set lives in the targets map. */
+/* Țintele active se găsesc în harta targets. */
 const volatile __u32 target_tgid;
-/* Emit a slow_syscall event for syscalls longer than this (0 = off). */
+/* Pragul în ns. Zero dezactivează alertele. */
 const volatile __u64 alert_ns;
-/* Also observe processes forked by an observed process. */
+const volatile __u32 return_nr = ~0U;
+/* Urmărim și procesele copil dacă s-a cerut opțiunea -f. */
 const volatile bool follow_children;
-/* Stop a target right after exec() until user space attached its uprobe. */
+/* Oprire temporară la exec, numai la cererea utilizatorului. */
 const volatile bool stop_on_exec;
 const volatile __u32 page_size = 4096;
 
-/* Children that could not be followed (targets map or ring buffer full). */
+/* Copii pierduți la umplerea hărții sau a bufferului. */
 __u64 follow_failures;
 
 #define SIGSTOP_NR 19
 
-/* Syscall entry time per thread */
+/* Cheia combină PID și TID, deci firele nu se suprascriu. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
 	__type(key, __u64);   /* pid_tgid */
-	__type(value, __u64); /* entry time, ns */
+	__type(value, __u64); /* Momentul intrării în ns. */
 } syscall_start SEC(".maps");
 
 struct {
@@ -45,9 +46,9 @@ struct {
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
 
-/* ---- bonus maps ---------------------------------------------------- */
+/* Hărți pentru funcțiile suplimentare. */
 
-/* Observed processes (tgid -> 1), filled by user space and on fork. */
+/* PID-urile urmărite vin din argumente sau din fork. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_TARGETS);
@@ -69,7 +70,7 @@ struct {
 	__type(value, struct sc_val);
 } per_syscall SEC(".maps");
 
-/* Syscall number -> enum sc_class, filled by user space. */
+/* Tipul fiecărui apel se stabilește în user space. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, MAX_SYSCALL_NR);
@@ -116,6 +117,7 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 	return bpf_map_lookup_elem(&stats, &zero);
 }
 
+/* Fiecare limită aparține clasei următoare. Comparațiile sunt în nanosecunde. */
 static __always_inline __u32 duration_bucket(__u64 ns)
 {
 	if (ns < 10 * NSEC_PER_USEC)
@@ -129,8 +131,9 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return SYSCALL_HIST_BUCKETS - 1;
 }
 
-/* ---- bonus helpers ------------------------------------------------- */
+/* Funcții auxiliare pentru histograme și fire. */
 
+/* Găsim bitul superior prin înjumătățiri succesive, fără operații în virgulă mobilă. */
 static __always_inline __u32 log2_bucket(__u64 v)
 {
 	__u32 r = 0;
@@ -152,6 +155,8 @@ static __always_inline void hist_add(__u64 *hist, __u64 ns)
 		hist[b]++;
 }
 
+#include "metrics.bpf.h"
+
 static __always_inline struct ext_stats *get_ext(__u32 tgid)
 {
 	struct ext_stats *e = bpf_map_lookup_elem(&ext, &tgid);
@@ -159,10 +164,13 @@ static __always_inline struct ext_stats *get_ext(__u32 tgid)
 	if (e)
 		return e;
 	bpf_map_update_elem(&ext, &tgid, &zero_ext, BPF_NOEXIST);
-	return bpf_map_lookup_elem(&ext, &tgid);
+	e = bpf_map_lookup_elem(&ext, &tgid);
+	if (!e)
+		count_failure();
+	return e;
 }
 
-/* Thread state; created as "running now" for the current thread. */
+/* La prima apariție a firului inițializăm doar intervalul cunoscut. */
 static __always_inline struct tstate *get_tstate(__u32 tid, __u32 tgid,
 						 bool running, __u64 now)
 {
@@ -172,19 +180,21 @@ static __always_inline struct tstate *get_tstate(__u32 tid, __u32 tgid,
 		return t;
 	bpf_map_update_elem(&threads, &tid, &zero_tstate, BPF_NOEXIST);
 	t = bpf_map_lookup_elem(&threads, &tid);
-	if (!t)
+	if (!t) {
+		count_failure();
 		return NULL;
+	}
 	t->tgid = tgid;
 	if (running) {
 		t->on_cpu = 1;
 		t->on_ts = now;
 	} else {
-		t->off_ts = now; /* first seen while off CPU */
+		t->off_ts = now; /* Prima observație este în afara CPU. */
 	}
 	return t;
 }
 
-/* ---- syscalls ------------------------------------------------------ */
+/* Intrarea și ieșirea din apelurile de sistem. */
 
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
@@ -203,16 +213,27 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 		s = this_cpu_stats();
 		if (s)
 			s->start_failures++;
+		if (basic_only)
+			return 0;
 		e = get_ext(pid_tgid >> 32);
 		if (e)
 			e->sc_start_failures++;
 	}
 
-	/* bonus: snapshot per-thread counters to explain slow syscalls */
+	if (basic_only)
+		return 0;
+	/* Salvăm valorile de la intrare pentru a explica durata apelului. */
 	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, ts);
 	if (t) {
 		t->sc_start = ts;
 		t->sc_nr = (__u32)ctx->id;
+		if (collect_details) {
+			__u32 nr = t->sc_nr;
+			__u8 *cls = bpf_map_lookup_elem(&sc_class, &nr);
+
+			if (cls && *cls)
+				identify_fd(t, ctx->args[0]);
+		}
 		t->snap_blocked_ns = t->blocked_ns;
 		t->snap_runq_ns = t->runq_ns;
 		t->snap_preemptions = t->preemptions;
@@ -247,7 +268,12 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	if (ret < 0)
 		e->sc_errors++;
 
-	/* per-syscall breakdown */
+	if (!collect_details)
+		return;
+	record_slow(tgid, tid, nr, duration, ret);
+	if (nr >= MAX_SYSCALL_NR)
+		nr = MAX_SYSCALL_NR - 1; /* alte numere, în afara tabelului */
+	/* Statistici cumulative pentru fiecare tip de apel. */
 	v = bpf_map_lookup_elem(&per_syscall, &key);
 	if (!v) {
 		struct sc_val zero = {};
@@ -255,21 +281,26 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 		bpf_map_update_elem(&per_syscall, &key, &zero, BPF_NOEXIST);
 		v = bpf_map_lookup_elem(&per_syscall, &key);
 	}
+	if (!v)
+		count_failure();
 	if (v) {
 		__sync_fetch_and_add(&v->count, 1);
 		__sync_fetch_and_add(&v->total_ns, duration);
 		if (ret < 0)
 			__sync_fetch_and_add(&v->errors, 1);
-		if (duration > v->max_ns)
-			v->max_ns = duration; /* racy max, good enough */
 	}
 
-	/* I/O classification */
+	/* Contăm octeții returnați efectiv de operațiile reușite. */
 	cls = bpf_map_lookup_elem(&sc_class, &nr);
 	if (cls && *cls != SC_OTHER) {
+		t = bpf_map_lookup_elem(&threads, &tid);
+		if (t) {
+			record_io(t, *cls, ret);
+			record_stage(t, e, *cls, ret, duration);
+		}
 		if (ret < 0) {
 			e->io_errors++;
-		} else if (*cls == SC_READ) {
+		} else if (*cls == SC_READ || *cls == SC_RECV) {
 			e->read_ops++;
 			e->read_bytes += ret;
 		} else if (*cls == SC_WRITE) {
@@ -285,13 +316,15 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 		hist_add(e->io_log2, duration);
 	}
 
-	/* latency alert with root-cause evidence */
+	/* Alertele conțin doar diferențele apărute în apelul curent. */
 	if (!alert_ns || duration < alert_ns)
 		return;
 	t = bpf_map_lookup_elem(&threads, &tid);
 	ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
-	if (!ev)
+	if (!ev) {
+		__sync_fetch_and_add(&dropped, 1);
 		return;
+	}
 	__builtin_memset(ev, 0, sizeof(*ev));
 	ev->type = EV_SLOW_SYSCALL;
 	ev->tgid = tgid;
@@ -307,7 +340,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 		ev->migrations = t->migrations - t->snap_migrations;
 		ev->faults = t->faults - t->snap_faults;
 		ev->voluntary = t->voluntary - t->snap_voluntary;
-		__builtin_memcpy(ev->culprit, t->culprit, COMM_LEN);
+		if (ev->preemptions)
+			__builtin_memcpy(ev->culprit, t->culprit, COMM_LEN);
 	}
 	bpf_get_current_comm(ev->comm, sizeof(ev->comm));
 	bpf_ringbuf_submit(ev, 0);
@@ -327,10 +361,13 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (!s)
 		return 0;
 
+	/* Durata include așteptarea pe CPU și blocarea în kernel. */
 	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
 	if (!start) {
-		/* e.g. the syscall began before the observer attached */
+		/* Apelul putea fi deja în curs la atașare. */
 		s->unmatched_exits++;
+		if (basic_only)
+			return 0;
 		account_syscall_ext(pid_tgid, (__u32)ctx->id, ctx->ret, 0,
 				    false);
 		return 0;
@@ -340,25 +377,43 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	duration = now > *start ? now - *start : 0;
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
+	/* Trambulina uretprobe poate apărea cu id -1 la ieșire pe x86.
+	 * O numărăm separat pentru a nu adăuga câte un apel artificial per mesaj. */
+	if (!basic_only && ctx->id < 0 && return_nr != ~0U) {
+		__u32 tid = (__u32)pid_tgid;
+		struct tstate *t = bpf_map_lookup_elem(&threads, &tid);
+
+		if (t && t->sc_nr == return_nr) {
+			struct ext_stats *e = get_ext(pid_tgid >> 32);
+
+			if (e)
+				e->probe_returns++;
+			return 0;
+		}
+	}
 	s->duration_hist[duration_bucket(duration)]++;
 	if (ctx->ret < 0)
 		s->errors++;
 
+	if (basic_only)
+		return 0;
 	account_syscall_ext(pid_tgid, (__u32)ctx->id, ctx->ret, duration,
 			    true);
 	return 0;
 }
 
-/* ---- thread / process lifecycle ------------------------------------ */
+/* Crearea și terminarea firelor și proceselor. */
 
-/* Returns a zeroed event that the caller must submit, or NULL. */
+/* Rezervarea trebuie urmată de submit sau discard. */
 static __always_inline struct event *reserve_event(__u32 type, __u32 tgid,
 						   __u32 tid)
 {
 	struct event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
 
-	if (!ev)
+	if (!ev) {
+		__sync_fetch_and_add(&dropped, 1);
 		return NULL;
+	}
 	__builtin_memset(ev, 0, sizeof(*ev));
 	ev->type = type;
 	ev->tgid = tgid;
@@ -376,7 +431,7 @@ static __always_inline void emit_lifecycle(__u32 type, __u32 tgid, __u32 tid)
 		bpf_ringbuf_submit(ev, 0);
 }
 
-/* Add the current on-CPU slice of a thread to its process. */
+/* Închidem felia de CPU și mutăm originea la momentul curent. */
 static __always_inline void commit_cpu(struct ext_stats *e, struct tstate *t,
 				       __u64 now)
 {
@@ -388,7 +443,7 @@ static __always_inline void commit_cpu(struct ext_stats *e, struct tstate *t,
 SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
-	/* Runs in the context of the exiting thread. */
+	/* Aici firul curent este chiar cel care se termină. */
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = pid_tgid >> 32, tid = (__u32)pid_tgid;
@@ -397,27 +452,25 @@ int on_thread_exit(void *ctx)
 
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
-	/* bonus */
+	if (basic_only) {
+		if (is_target(pid_tgid) && BPF_CORE_READ(task, signal, live.counter) == 0)
+			bpf_map_delete_elem(&targets, &tgid);
+		return 0;
+	}
 	t = bpf_map_lookup_elem(&threads, &tid);
 	e = t ? bpf_map_lookup_elem(&ext, &tgid) : NULL;
 	if (e)
 		commit_cpu(e, t, bpf_ktime_get_ns());
 
 	if (!is_target(pid_tgid)) {
-		/* a sibling that exited at the same time already untracked us */
+		/* Alt fir a eliminat deja procesul din hartă. */
 		if (t)
 			bpf_map_delete_elem(&threads, &tid);
 		return 0;
 	}
 
 	emit_lifecycle(EV_THREAD_EXIT, tgid, tid);
-	/*
-	 * The process is gone when its last thread exits, which need not be
-	 * the main thread. Untracking it here frees its slot, tells user space
-	 * that it ended and keeps a later process that gets the same PID from
-	 * being observed. Other threads stay in the map until on_switch() sees
-	 * their final switch-out.
-	 */
+	/* Ultimul fir poate fi diferit de cel principal. Eliberăm PID-ul abia acum. */
 	if (BPF_CORE_READ(task, signal, live.counter) == 0) {
 		bpf_map_delete_elem(&targets, &tgid);
 		bpf_map_delete_elem(&threads, &tid);
@@ -438,7 +491,7 @@ int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
 	if (ctgid == ptgid) {
 		emit_lifecycle(EV_THREAD_START, ctgid, ctid);
 	} else if (follow_children) {
-		/* Only follow children that user space gets to know about. */
+		/* Înregistrăm copilul numai dacă îi putem anunța existența. */
 		ev = reserve_event(EV_PROCESS_START, ctgid, ctid);
 		if (!ev) {
 			__sync_fetch_and_add(&follow_failures, 1);
@@ -466,9 +519,9 @@ int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid,
 	if (!is_target_tgid(tgid))
 		return 0;
 
-	/* new address space: the old RSS values no longer apply */
+	/* După exec, valorile RSS ale vechii imagini nu mai sunt valabile. */
 	bpf_map_delete_elem(&rss, &tgid);
-	/* exec() from a secondary thread: it takes over the main thread's id */
+	/* Firul care face exec preia identificatorul firului principal. */
 	if (old_tid != p->pid) {
 		bpf_map_delete_elem(&threads, &old_tid);
 		bpf_map_delete_elem(&syscall_start, &old_key);
@@ -476,19 +529,18 @@ int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid,
 
 	ev = reserve_event(EV_EXEC, tgid, p->pid);
 	if (!ev)
-		return 0; /* nobody would resume it: do not stop it */
-	/*
-	 * The new program image has not run a single instruction yet: hold it
-	 * until user space has attached the uprobe to the new executable. The
-	 * event is submitted after the signal, so that SIGCONT comes last.
-	 */
-	if (stop_on_exec)
+		return 0; /* Fără eveniment de reluare nu oprim procesul. */
+	/* Semnalul precedă publicarea evenimentului de exec. */
+	if (stop_on_exec) {
 		ev->stopped = bpf_send_signal(SIGSTOP_NR) == 0;
+		if (!ev->stopped)
+			__sync_fetch_and_add(&stop_failures, 1);
+	}
 	bpf_ringbuf_submit(ev, 0);
 	return 0;
 }
 
-/* ---- scheduler ------------------------------------------------------ */
+/* Timp pe CPU, timp blocat și așteptare în coada de rulare. */
 
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
@@ -508,11 +560,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			t->on_cpu = 0;
 			t->off_ts = now;
 			if (preempt || prev_state == TASK_RUNNING_STATE) {
-				/*
-				 * Preempted: still runnable, waits for a CPU.
-				 * This includes a thread interrupted while it
-				 * was about to block (state already changed).
-				 */
+				/* Un fir preemptat poate avea deja starea schimbată înainte de blocare. */
 				e->involuntary_switches++;
 				t->preemptions++;
 				t->off_kind = OFF_RUNNABLE;
@@ -526,7 +574,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			}
 		}
 	}
-	/* An exited thread never runs again, even if its process is gone. */
+	/* Ultima comutare eliberează starea firului. */
 	if (ptid && (prev_state & TASK_DEAD_STATE))
 		bpf_map_delete_elem(&threads, &ptid);
 
@@ -534,6 +582,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 		e = get_ext(ntgid);
 		t = get_tstate(ntid, ntgid, false, now);
 		if (e && t) {
+			/* Histograma primește așteptarea întreagă la revenirea pe CPU. */
 			if (t->off_kind == OFF_RUNNABLE && now > t->runnable_ts) {
 				__u64 d = now - t->runnable_ts;
 
@@ -542,9 +591,20 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 				hist_add(e->runq_log2, d);
 				if (t->woken)
 					hist_add(e->wakeup_log2, d);
+				/* Muchia se încheie când firul trezit primește CPU. */
+				if (t->woken && t->waker) {
+					struct event *ev = reserve_event(EV_WAKE, ntgid, ntid);
+
+					if (ev) {
+						ev->parent_tgid = t->waker;
+						ev->dur_ns = d;
+						ev->migrations = t->migrations - t->wake_migrations;
+						bpf_ringbuf_submit(ev, 0);
+					}
+				}
 			} else if (t->off_kind == OFF_BLOCKED &&
 				   now > t->off_ts) {
-				/* missed the wakeup: count it all as blocked */
+				/* Fără trezirea intermediară estimăm întregul timp ca blocat. */
 				e->off_blocked_ns += now - t->off_ts;
 				t->blocked_ns += now - t->off_ts;
 			}
@@ -573,19 +633,24 @@ static __always_inline void on_wakeup_common(struct task_struct *p, bool new)
 	if (!e || !t || t->on_cpu)
 		return;
 
+	/* Trezirea separă partea blocată de timpul petrecut în coada de rulare. */
 	if (new) {
 		t->off_ts = now;
 	} else if (t->off_kind == OFF_BLOCKED && now > t->off_ts) {
 		e->off_blocked_ns += now - t->off_ts;
 		t->blocked_ns += now - t->off_ts;
 	} else if (t->off_kind == OFF_RUNNABLE) {
-		return; /* already waiting for a CPU */
+		return; /* Evităm resetarea unei așteptări deja începute. */
 	}
 	t->off_kind = OFF_RUNNABLE;
 	t->runnable_ts = now;
 	t->woken = 1;
-	if (waker != tgid && is_target_tgid(waker))
+	t->waker = 0;
+	if (waker != tgid && is_target_tgid(waker)) {
+		t->waker = waker;
+		t->wake_migrations = t->migrations;
 		e->cross_wakeups++;
+	}
 }
 
 SEC("tp_btf/sched_wakeup")
@@ -620,7 +685,7 @@ int BPF_PROG(on_migrate, struct task_struct *p, int dest_cpu)
 	return 0;
 }
 
-/* ---- memory ---------------------------------------------------------- */
+/* Defecte de pagină și memorie rezidentă. */
 
 SEC("fentry/handle_mm_fault")
 int BPF_PROG(on_fault_enter, struct vm_area_struct *vma, unsigned long address)
@@ -633,7 +698,7 @@ int BPF_PROG(on_fault_enter, struct vm_area_struct *vma, unsigned long address)
 		return 0;
 	now = bpf_ktime_get_ns();
 	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, now);
-	/* a retry of the same fault keeps its first start time */
+	/* La reîncercare păstrăm începutul primului acces. */
 	if (t && (!t->fault_start || t->fault_addr != address)) {
 		t->fault_start = now;
 		t->fault_addr = address;
@@ -653,10 +718,7 @@ int BPF_PROG(on_fault_exit, struct vm_area_struct *vma, unsigned long address,
 
 	if (!is_target(pid_tgid))
 		return 0;
-	/*
-	 * Same rules as the kernel's own accounting (mm_account_fault): a
-	 * fault that must be retried is counted once, when it completes.
-	 */
+	/* Un defect de pagină reluat se numără o singură dată, la final. */
 	if (ret & VM_FAULT_RETRY)
 		return 0;
 	e = get_ext(pid_tgid >> 32);
@@ -676,12 +738,7 @@ int BPF_PROG(on_fault_exit, struct vm_area_struct *vma, unsigned long address,
 	return 0;
 }
 
-/*
- * rss_stat only reports the counter that changed. For a process that was
- * already running, start from the current value of all counters. The per-CPU
- * part of the counters is ignored, so a seeded value can be slightly off until
- * the kernel reports that counter.
- */
+/* Valorile globale RSS pot omite temporar actualizările locale ale unui CPU. */
 static __always_inline void seed_rss(struct rss_val *r)
 {
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
@@ -707,7 +764,7 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 	struct rss_val *r, seed;
 	int m = ctx->member;
 
-	/* curr: the counter belongs to the current task's mm */
+	/* Acceptăm doar memoria procesului curent. */
 	if (!ctx->curr || !is_target_tgid(tgid))
 		return 0;
 	if (m < 0 || m >= RSS_MEMBERS)
@@ -721,26 +778,15 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 			return 0;
 	}
 	r->member[m] = ctx->size;
+	__sync_fetch_and_or(&r->seen, 1ULL << m);
 	return 0;
 }
 
-/* ---- application level: market update latency ------------------------ */
+/* Latența unui mesaj, de la publicare până la procesare. */
 
-/*
- * Attached by user space (no workload change) to map_set(map, symbol,
- * price) in the consumers. symbol points into the received PacketData,
- * which carries the producer's CLOCK_MONOTONIC send timestamp. Two layouts
- * exist in the workloads:
- *   shm, unix-sock: { struct timespec timestamp; unsigned price; char symbol[7]; }
- *                   -> timestamp at symbol - 20
- *   net-sock (#pragma pack(1)): { char symbol[7]; unsigned price;
- *                   struct timespec timestamp; } -> timestamp at symbol + 11
- * The first candidate that is a plausible recent timestamp is used.
- */
+/* Față de symbol, timestamp-ul e la −20 octeți în SHM/UNIX și +11 în TCP compactat. */
 #define LAYOUT_NATURAL_OFFSET (-20)
 #define LAYOUT_PACKED_OFFSET 11
-/* Older timestamps are garbage; queued messages can wait for over a minute. */
-#define MAX_MSG_AGE_NS (300 * NSEC_PER_SEC)
 
 static __always_inline __u64 read_sent_ts(const char *p, __u64 now)
 {
@@ -749,7 +795,7 @@ static __always_inline __u64 read_sent_ts(const char *p, __u64 now)
 
 	if (bpf_probe_read_user(&ts, sizeof(ts), p))
 		return 0;
-	if (ts.sec <= 0 || ts.nsec < 0 || ts.nsec >= (__s64)NSEC_PER_SEC)
+	if (ts.sec <= 0 || (__u64)ts.sec > now / NSEC_PER_SEC || ts.nsec < 0 || ts.nsec >= (__s64)NSEC_PER_SEC)
 		return 0;
 	sent = (__u64)ts.sec * NSEC_PER_SEC + (__u64)ts.nsec;
 	if (sent > now || now - sent > MAX_MSG_AGE_NS)
@@ -779,5 +825,42 @@ int BPF_UPROBE(on_map_set, void *map, const char *symbol)
 	}
 	e->msgs++;
 	hist_add(e->e2e_log2, now - sent);
+	struct tstate *t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, now);
+
+	if (t) {
+		/* Doar socketurile au un moment recv observabil. */
+		if (t->received >= sent && t->received <= now) {
+			hist_add(e->published_recv, t->received - sent);
+			hist_add(e->recv_to_map, now - t->received);
+		}
+		t->received = 0;
+		t->mapped = 0;
+		t->published = sent;
+		t->map_start = now;
+		t->map_runq = t->runq_ns;
+		t->map_blocked = t->blocked_ns;
+	}
+	return 0;
+}
+
+/* Returul map_set încheie procesarea în memorie a mesajului. */
+SEC("uretprobe")
+int BPF_URETPROBE(on_map_return, int result)
+{
+	__u64 id = bpf_get_current_pid_tgid(), now = bpf_ktime_get_ns();
+	__u32 tid = id;
+	struct tstate *t = bpf_map_lookup_elem(&threads, &tid);
+	struct ext_stats *e;
+
+	if (!t || !t->map_start || !is_target(id))
+		return 0;
+	e = get_ext(id >> 32);
+	if (e && result >= 0 && now >= t->map_start) {
+		hist_add(e->map_time, now - t->map_start);
+		t->mapped = now;
+		e->map_runq_ns += t->runq_ns - t->map_runq;
+		e->map_blocked_ns += t->blocked_ns - t->map_blocked;
+	}
+	t->map_start = 0;
 	return 0;
 }
