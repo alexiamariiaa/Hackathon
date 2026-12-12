@@ -9,6 +9,9 @@
 #   TIMEOUT=<sec>  stop the workload after <sec> seconds (default: 0 = wait
 #                  until both processes exit). Useful for workloads that
 #                  never finish (e.g. a lost wakeup in cpu-intensive/shm).
+#   OBSERVER_ARGS  extra observer options, e.g. "-a 2000" for slow-syscall
+#                  alerts. RESULT_SUFFIX=-x writes results/<...>-x.json.
+#   CPU_PRODUCER, CPU_CONSUMER  pin a process to a CPU list (taskset -c)
 #
 # The observed process is started stopped (SIGSTOP) and resumed only after
 # the observer has attached, so short workloads are observed from their
@@ -54,20 +57,30 @@ cd "$root"
 bazel build //... >/dev/null
 
 bin=$root/bazel-bin
-out=$root/results/$workload-$ipc-$role.json
-log=$root/results/$workload-$ipc-$role.log
+out=$root/results/$workload-$ipc-$role${RESULT_SUFFIX:-}.json
+log=$root/results/$workload-$ipc-$role${RESULT_SUFFIX:-}.log
 mkdir -p "$root/results"
 
 pids=()
 cleanup() {
 	kill "${pids[@]}" 2>/dev/null || true
+	# a stopped process would keep its SIGTERM pending forever
+	kill -CONT "${pids[@]}" 2>/dev/null || true
 	wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
+# Optional CPU pinning (taskset exec()s, so the PID is kept).
+pin() {
+	if [ -n "${1:-}" ]; then
+		echo taskset -c "$1"
+	fi
+}
+
 # Start a binary stopped; it keeps the same PID once resumed (exec).
 start_stopped() {
-	bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
+	# shellcheck disable=SC2046
+	$(pin "${2:-}") bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
 }
 
 # Attach the observer to $1, wait until its programs are attached, resume $1.
@@ -81,7 +94,9 @@ observe_and_resume() {
 	done
 
 	: >"$log"
-	$sudo "$bin/observer/observer" "$target" >"$out" 2>"$log" &
+	# shellcheck disable=SC2086 # OBSERVER_ARGS is a list of options
+	$sudo "$bin/observer/observer" ${OBSERVER_ARGS:-} "$target" \
+		>"$out" 2>"$log" &
 	pids+=("$!")
 	for i in $(seq 500); do
 		grep -q Watching "$log" && break
@@ -96,21 +111,26 @@ cd "$root/$workload/$dir"
 producer_bin=$bin/$workload/$prefix-$ipc-producer
 consumer_bin=$bin/$workload/$prefix-$ipc-consumer
 
+cpu_p=${CPU_PRODUCER:-}
+cpu_c=${CPU_CONSUMER:-}
+
 if [ "$role" = producer ]; then
-	start_stopped "$producer_bin"
+	start_stopped "$producer_bin" "$cpu_p"
 	producer=$!
 	pids+=("$producer")
 	observe_and_resume "$producer"
 	sleep 0.5
-	"$consumer_bin" >/dev/null &
+	# shellcheck disable=SC2046
+	$(pin "$cpu_c") "$consumer_bin" >/dev/null &
 	consumer=$!
 	pids+=("$consumer")
 else
-	"$producer_bin" >/dev/null &
+	# shellcheck disable=SC2046
+	$(pin "$cpu_p") "$producer_bin" >/dev/null &
 	producer=$!
 	pids+=("$producer")
 	sleep 0.5
-	start_stopped "$consumer_bin"
+	start_stopped "$consumer_bin" "$cpu_c"
 	consumer=$!
 	pids+=("$consumer")
 	observe_and_resume "$consumer"

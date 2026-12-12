@@ -1,0 +1,1 @@
+{"syscalls":800000,"bare_s":0.385,"ebpf_observer_s":1.281,"strace_syscalls":40000,"strace_s":39.037,"bare_ns_per_syscall":481,"ebpf_ns_per_syscall":1601,"strace_ns_per_syscall":975925,"ebpf_overhead_pct":232.7,"strace_slowdown_x":2027.9}

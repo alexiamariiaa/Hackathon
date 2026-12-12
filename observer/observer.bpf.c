@@ -1,13 +1,28 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "observer.h"
 
 #define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_SEC 1000000000ULL
+
+/* TASK_RUNNING: a task switched out in this state was preempted. */
+#define TASK_RUNNING_STATE 0
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+/* Kept for compatibility; the observed set lives in the targets map. */
 const volatile __u32 target_tgid;
+/* Emit a slow_syscall event for syscalls longer than this (0 = off). */
+const volatile __u64 alert_ns;
+/* Also observe processes forked by an observed process. */
+const volatile bool follow_children;
+/* Stop a target right after exec() until user space attached its uprobe. */
+const volatile bool stop_on_exec;
+
+#define SIGSTOP_NR 19
 
 /* Syscall entry time per thread */
 struct {
@@ -24,9 +39,69 @@ struct {
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
 
+/* ---- bonus maps ---------------------------------------------------- */
+
+/* Observed processes (tgid -> 1), filled by user space and on fork. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32);
+	__type(value, __u8);
+} targets SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32); /* tgid */
+	__type(value, struct ext_stats);
+} ext SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct sc_key);
+	__type(value, struct sc_val);
+} per_syscall SEC(".maps");
+
+/* Syscall number -> enum sc_class, filled by user space. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_SYSCALL_NR);
+	__type(key, __u32);
+	__type(value, __u8);
+} sc_class SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32); /* tid */
+	__type(value, struct tstate);
+} threads SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TARGETS);
+	__type(key, __u32); /* tgid */
+	__type(value, struct rss_val);
+} rss SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} events SEC(".maps");
+
+static const struct ext_stats zero_ext;
+static const struct tstate zero_tstate;
+static const struct rss_val zero_rss;
+
+static __always_inline bool is_target_tgid(__u32 tgid)
+{
+	return bpf_map_lookup_elem(&targets, &tgid) != NULL;
+}
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
-	return (pid_tgid >> 32) == target_tgid;
+	return is_target_tgid(pid_tgid >> 32);
 }
 
 static __always_inline struct syscall_stats *this_cpu_stats(void)
@@ -49,11 +124,69 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return SYSCALL_HIST_BUCKETS - 1;
 }
 
+/* ---- bonus helpers ------------------------------------------------- */
+
+static __always_inline __u32 log2_bucket(__u64 v)
+{
+	__u32 r = 0;
+
+	if (v >> 32) { v >>= 32; r += 32; }
+	if (v >> 16) { v >>= 16; r += 16; }
+	if (v >> 8) { v >>= 8; r += 8; }
+	if (v >> 4) { v >>= 4; r += 4; }
+	if (v >> 2) { v >>= 2; r += 2; }
+	if (v >> 1) { r += 1; }
+	return r < LOG2_BUCKETS ? r : LOG2_BUCKETS - 1;
+}
+
+static __always_inline void hist_add(__u64 *hist, __u64 ns)
+{
+	__u32 b = log2_bucket(ns);
+
+	if (b < LOG2_BUCKETS)
+		hist[b]++;
+}
+
+static __always_inline struct ext_stats *get_ext(__u32 tgid)
+{
+	struct ext_stats *e = bpf_map_lookup_elem(&ext, &tgid);
+
+	if (e)
+		return e;
+	bpf_map_update_elem(&ext, &tgid, &zero_ext, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&ext, &tgid);
+}
+
+/* Thread state; created as "running now" for the current thread. */
+static __always_inline struct tstate *get_tstate(__u32 tid, __u32 tgid,
+						 bool running, __u64 now)
+{
+	struct tstate *t = bpf_map_lookup_elem(&threads, &tid);
+
+	if (t)
+		return t;
+	bpf_map_update_elem(&threads, &tid, &zero_tstate, BPF_NOEXIST);
+	t = bpf_map_lookup_elem(&threads, &tid);
+	if (!t)
+		return NULL;
+	t->tgid = tgid;
+	if (running) {
+		t->on_cpu = 1;
+		t->on_ts = now;
+	} else {
+		t->off_ts = now; /* first seen while off CPU */
+	}
+	return t;
+}
+
+/* ---- syscalls ------------------------------------------------------ */
+
 SEC("tracepoint/raw_syscalls/sys_enter")
-int on_sys_enter(void *ctx)
+int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct syscall_stats *s;
+	struct tstate *t;
 	__u64 ts;
 
 	if (!is_target(pid_tgid))
@@ -65,7 +198,106 @@ int on_sys_enter(void *ctx)
 		if (s)
 			s->start_failures++;
 	}
+
+	/* bonus: snapshot per-thread counters to explain slow syscalls */
+	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, ts);
+	if (t) {
+		t->sc_start = ts;
+		t->sc_nr = (__u32)ctx->id;
+		t->snap_blocked_ns = t->blocked_ns;
+		t->snap_runq_ns = t->runq_ns;
+		t->snap_preemptions = t->preemptions;
+		t->snap_migrations = t->migrations;
+		t->snap_faults = t->faults;
+		t->snap_voluntary = t->voluntary;
+	}
 	return 0;
+}
+
+static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
+						long ret, __u64 duration,
+						bool matched)
+{
+	__u32 tgid = pid_tgid >> 32, tid = (__u32)pid_tgid;
+	struct sc_key key = { .tgid = tgid, .nr = nr };
+	struct ext_stats *e = get_ext(tgid);
+	struct sc_val *v;
+	struct tstate *t;
+	struct event *ev;
+	__u8 *cls;
+
+	if (!e)
+		return;
+	if (!matched) {
+		e->sc_unmatched++;
+		return;
+	}
+
+	e->sc_hist[duration_bucket(duration)]++;
+	hist_add(e->sc_log2, duration);
+	if (ret < 0)
+		e->sc_errors++;
+
+	/* per-syscall breakdown */
+	v = bpf_map_lookup_elem(&per_syscall, &key);
+	if (!v) {
+		struct sc_val zero = {};
+
+		bpf_map_update_elem(&per_syscall, &key, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&per_syscall, &key);
+	}
+	if (v) {
+		__sync_fetch_and_add(&v->count, 1);
+		__sync_fetch_and_add(&v->total_ns, duration);
+		if (ret < 0)
+			__sync_fetch_and_add(&v->errors, 1);
+		if (duration > v->max_ns)
+			v->max_ns = duration; /* racy max, good enough */
+	}
+
+	/* I/O classification */
+	cls = bpf_map_lookup_elem(&sc_class, &nr);
+	if (cls && *cls != SC_OTHER) {
+		if (ret < 0) {
+			e->io_errors++;
+		} else if (*cls == SC_READ) {
+			e->read_ops++;
+			e->read_bytes += ret;
+		} else if (*cls == SC_WRITE) {
+			e->write_ops++;
+			e->write_bytes += ret;
+		} else {
+			e->sync_ops++;
+		}
+		hist_add(e->io_log2, duration);
+	}
+
+	/* latency alert with root-cause evidence */
+	if (!alert_ns || duration < alert_ns)
+		return;
+	t = bpf_map_lookup_elem(&threads, &tid);
+	ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+	if (!ev)
+		return;
+	__builtin_memset(ev, 0, sizeof(*ev));
+	ev->type = EV_SLOW_SYSCALL;
+	ev->tgid = tgid;
+	ev->tid = tid;
+	ev->sc_nr = nr;
+	ev->ts = bpf_ktime_get_ns();
+	ev->ret = ret;
+	ev->dur_ns = duration;
+	if (t) {
+		ev->blocked_ns = t->blocked_ns - t->snap_blocked_ns;
+		ev->runq_ns = t->runq_ns - t->snap_runq_ns;
+		ev->preemptions = t->preemptions - t->snap_preemptions;
+		ev->migrations = t->migrations - t->snap_migrations;
+		ev->faults = t->faults - t->snap_faults;
+		ev->voluntary = t->voluntary - t->snap_voluntary;
+		__builtin_memcpy(ev->culprit, t->culprit, COMM_LEN);
+	}
+	bpf_get_current_comm(ev->comm, sizeof(ev->comm));
+	bpf_ringbuf_submit(ev, 0);
 }
 
 SEC("tracepoint/raw_syscalls/sys_exit")
@@ -86,6 +318,8 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (!start) {
 		/* e.g. the syscall began before the observer attached */
 		s->unmatched_exits++;
+		account_syscall_ext(pid_tgid, (__u32)ctx->id, ctx->ret, 0,
+				    false);
 		return 0;
 	}
 
@@ -96,7 +330,29 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	s->duration_hist[duration_bucket(duration)]++;
 	if (ctx->ret < 0)
 		s->errors++;
+
+	account_syscall_ext(pid_tgid, (__u32)ctx->id, ctx->ret, duration,
+			    true);
 	return 0;
+}
+
+/* ---- thread / process lifecycle ------------------------------------ */
+
+static __always_inline void emit_lifecycle(__u32 type, __u32 tgid, __u32 tid,
+					   __u32 parent_tgid)
+{
+	struct event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+
+	if (!ev)
+		return;
+	__builtin_memset(ev, 0, sizeof(*ev));
+	ev->type = type;
+	ev->tgid = tgid;
+	ev->tid = tid;
+	ev->parent_tgid = parent_tgid;
+	ev->ts = bpf_ktime_get_ns();
+	bpf_get_current_comm(ev->comm, sizeof(ev->comm));
+	bpf_ringbuf_submit(ev, 0);
 }
 
 SEC("tracepoint/sched/sched_process_exit")
@@ -104,8 +360,304 @@ int on_thread_exit(void *ctx)
 {
 	/* Runs in the context of the exiting thread. */
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 tid = (__u32)pid_tgid;
 
-	if (is_target(pid_tgid))
-		bpf_map_delete_elem(&syscall_start, &pid_tgid);
+	if (!is_target(pid_tgid))
+		return 0;
+
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	/* bonus */
+	bpf_map_delete_elem(&threads, &tid);
+	emit_lifecycle(EV_THREAD_EXIT, pid_tgid >> 32, tid, 0);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
+{
+	__u32 ptgid = parent->tgid, ctgid = child->tgid, ctid = child->pid;
+	__u8 one = 1;
+
+	if (!is_target_tgid(ptgid))
+		return 0;
+
+	if (ctgid == ptgid) {
+		emit_lifecycle(EV_THREAD_START, ctgid, ctid, ptgid);
+	} else if (follow_children) {
+		bpf_map_update_elem(&targets, &ctgid, &one, BPF_ANY);
+		emit_lifecycle(EV_PROCESS_START, ctgid, ctid, ptgid);
+	}
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid,
+	     struct linux_binprm *bprm)
+{
+	__u32 tgid = p->tgid;
+
+	if (!is_target_tgid(tgid))
+		return 0;
+	emit_lifecycle(EV_EXEC, tgid, p->pid, 0);
+	/*
+	 * The new program image has not run a single instruction yet: hold it
+	 * until user space has attached the uprobe to the new executable.
+	 */
+	if (stop_on_exec)
+		bpf_send_signal(SIGSTOP_NR);
+	return 0;
+}
+
+/* ---- scheduler ------------------------------------------------------ */
+
+SEC("tp_btf/sched_switch")
+int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
+	     struct task_struct *next, unsigned int prev_state)
+{
+	__u32 ptgid = prev->tgid, ptid = prev->pid;
+	__u32 ntgid = next->tgid, ntid = next->pid;
+	__u64 now = bpf_ktime_get_ns();
+	struct ext_stats *e;
+	struct tstate *t;
+
+	if (ptid && is_target_tgid(ptgid)) {
+		e = get_ext(ptgid);
+		t = get_tstate(ptid, ptgid, true, now);
+		if (e && t) {
+			if (t->on_cpu && now > t->on_ts)
+				e->cpu_ns += now - t->on_ts;
+			t->on_cpu = 0;
+			t->off_ts = now;
+			if (prev_state == TASK_RUNNING_STATE) {
+				/* preempted: still runnable, waits for a CPU */
+				e->involuntary_switches++;
+				t->preemptions++;
+				t->off_kind = OFF_RUNNABLE;
+				t->runnable_ts = now;
+				t->woken = 0;
+				BPF_CORE_READ_STR_INTO(&t->culprit, next, comm);
+			} else {
+				e->voluntary_switches++;
+				t->voluntary++;
+				t->off_kind = OFF_BLOCKED;
+			}
+		}
+	}
+
+	if (ntid && is_target_tgid(ntgid)) {
+		e = get_ext(ntgid);
+		t = get_tstate(ntid, ntgid, false, now);
+		if (e && t) {
+			if (t->off_kind == OFF_RUNNABLE && now > t->runnable_ts) {
+				__u64 d = now - t->runnable_ts;
+
+				e->runq_ns += d;
+				t->runq_ns += d;
+				hist_add(e->runq_log2, d);
+				if (t->woken)
+					hist_add(e->wakeup_log2, d);
+			} else if (t->off_kind == OFF_BLOCKED &&
+				   now > t->off_ts) {
+				/* missed the wakeup: count it all as blocked */
+				e->off_blocked_ns += now - t->off_ts;
+				t->blocked_ns += now - t->off_ts;
+			}
+			if (t->off_kind != OFF_NONE && now > t->off_ts)
+				hist_add(e->off_log2, now - t->off_ts);
+			t->off_kind = OFF_NONE;
+			t->on_cpu = 1;
+			t->on_ts = now;
+		}
+	}
+	return 0;
+}
+
+static __always_inline void on_wakeup_common(struct task_struct *p, bool new)
+{
+	__u32 tgid = p->tgid, tid = p->pid;
+	__u64 now = bpf_ktime_get_ns();
+	__u32 waker = bpf_get_current_pid_tgid() >> 32;
+	struct ext_stats *e;
+	struct tstate *t;
+
+	if (!is_target_tgid(tgid))
+		return;
+	e = get_ext(tgid);
+	t = get_tstate(tid, tgid, false, now);
+	if (!e || !t || t->on_cpu)
+		return;
+
+	if (new) {
+		t->off_ts = now;
+	} else if (t->off_kind == OFF_BLOCKED && now > t->off_ts) {
+		e->off_blocked_ns += now - t->off_ts;
+		t->blocked_ns += now - t->off_ts;
+	} else if (t->off_kind == OFF_RUNNABLE) {
+		return; /* already waiting for a CPU */
+	}
+	t->off_kind = OFF_RUNNABLE;
+	t->runnable_ts = now;
+	t->woken = 1;
+	if (waker != tgid && is_target_tgid(waker))
+		e->cross_wakeups++;
+}
+
+SEC("tp_btf/sched_wakeup")
+int BPF_PROG(on_wakeup, struct task_struct *p)
+{
+	on_wakeup_common(p, false);
+	return 0;
+}
+
+SEC("tp_btf/sched_wakeup_new")
+int BPF_PROG(on_wakeup_new, struct task_struct *p)
+{
+	on_wakeup_common(p, true);
+	return 0;
+}
+
+SEC("tp_btf/sched_migrate_task")
+int BPF_PROG(on_migrate, struct task_struct *p, int dest_cpu)
+{
+	__u32 tgid = p->tgid, tid = p->pid;
+	struct ext_stats *e;
+	struct tstate *t;
+
+	if (!is_target_tgid(tgid))
+		return 0;
+	e = get_ext(tgid);
+	if (e)
+		e->migrations++;
+	t = bpf_map_lookup_elem(&threads, &tid);
+	if (t)
+		t->migrations++;
+	return 0;
+}
+
+/* ---- memory ---------------------------------------------------------- */
+
+SEC("fentry/handle_mm_fault")
+int BPF_PROG(on_fault_enter)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct tstate *t;
+	__u64 now;
+
+	if (!is_target(pid_tgid))
+		return 0;
+	now = bpf_ktime_get_ns();
+	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, now);
+	if (t)
+		t->fault_start = now;
+	return 0;
+}
+
+SEC("fexit/handle_mm_fault")
+int BPF_PROG(on_fault_exit, struct vm_area_struct *vma, unsigned long address,
+	     unsigned int flags, struct pt_regs *regs, vm_fault_t ret)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 tid = (__u32)pid_tgid;
+	struct ext_stats *e;
+	struct tstate *t;
+	__u64 now;
+
+	if (!is_target(pid_tgid))
+		return 0;
+	e = get_ext(pid_tgid >> 32);
+	if (!e)
+		return 0;
+	e->faults++;
+	if (ret & VM_FAULT_MAJOR)
+		e->major_faults++;
+	t = bpf_map_lookup_elem(&threads, &tid);
+	if (t) {
+		t->faults++;
+		now = bpf_ktime_get_ns();
+		if (t->fault_start && now > t->fault_start)
+			hist_add(e->fault_log2, now - t->fault_start);
+		t->fault_start = 0;
+	}
+	return 0;
+}
+
+SEC("tracepoint/kmem/rss_stat")
+int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
+{
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	struct rss_val *r;
+	int m = ctx->member;
+
+	/* curr: the counter belongs to the current task's mm */
+	if (!ctx->curr || !is_target_tgid(tgid))
+		return 0;
+	if (m < 0 || m >= RSS_MEMBERS)
+		return 0;
+	r = bpf_map_lookup_elem(&rss, &tgid);
+	if (!r) {
+		bpf_map_update_elem(&rss, &tgid, &zero_rss, BPF_NOEXIST);
+		r = bpf_map_lookup_elem(&rss, &tgid);
+		if (!r)
+			return 0;
+	}
+	r->member[m] = ctx->size;
+	r->seen_mask |= 1ULL << m;
+	return 0;
+}
+
+/* ---- application level: market update latency ------------------------ */
+
+/*
+ * Attached by user space (no workload change) to map_set(map, symbol,
+ * price) in the consumers. symbol points into the received PacketData,
+ * which carries the producer's CLOCK_MONOTONIC send timestamp. Two layouts
+ * exist in the workloads:
+ *   shm, unix-sock: { struct timespec timestamp; unsigned price; char symbol[7]; }
+ *                   -> timestamp at symbol - 20
+ *   net-sock (#pragma pack(1)): { char symbol[7]; unsigned price;
+ *                   struct timespec timestamp; } -> timestamp at symbol + 11
+ * The first candidate that is a plausible recent timestamp is used.
+ */
+#define LAYOUT_NATURAL_OFFSET (-20)
+#define LAYOUT_PACKED_OFFSET 11
+
+static __always_inline __u64 read_sent_ts(const char *p, __u64 now)
+{
+	struct { __s64 sec, nsec; } ts;
+	__u64 sent;
+
+	if (bpf_probe_read_user(&ts, sizeof(ts), p))
+		return 0;
+	if (ts.sec <= 0 || ts.nsec < 0 || ts.nsec >= (__s64)NSEC_PER_SEC)
+		return 0;
+	sent = (__u64)ts.sec * NSEC_PER_SEC + (__u64)ts.nsec;
+	if (sent > now || now - sent > 60 * NSEC_PER_SEC)
+		return 0;
+	return sent;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(on_map_set, void *map, const char *symbol)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct ext_stats *e;
+	__u64 sent, now;
+
+	if (!is_target(pid_tgid))
+		return 0;
+	e = get_ext(pid_tgid >> 32);
+	if (!e)
+		return 0;
+	now = bpf_ktime_get_ns();
+	sent = read_sent_ts(symbol + LAYOUT_NATURAL_OFFSET, now);
+	if (!sent)
+		sent = read_sent_ts(symbol + LAYOUT_PACKED_OFFSET, now);
+	if (!sent) {
+		e->msgs_invalid++;
+		return 0;
+	}
+	e->msgs++;
+	hist_add(e->e2e_log2, now - sent);
 	return 0;
 }

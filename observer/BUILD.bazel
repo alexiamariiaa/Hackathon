@@ -24,7 +24,9 @@ genrule(
         ":vmlinux_h",
     ],
     outs = ["observer.bpf.o"],
-    cmd = "clang -g -O2 -target bpf -I$(RULEDIR) -c $(location observer.bpf.c) -o $@",
+    cmd = "clang -g -O2 -target bpf -D__TARGET_ARCH_" +
+          "$$(uname -m | sed -e s/x86_64/x86/ -e s/aarch64/arm64/) " +
+          "-I$(RULEDIR) -c $(location observer.bpf.c) -o $@",
 )
 
 genrule(
@@ -34,9 +36,24 @@ genrule(
     cmd = SET_PATH + BPFTOOL + " gen skeleton $(location :observer_bpf_o) > $@",
 )
 
+# Bonus: syscall number -> name table for this architecture, generated from
+# the C library headers (no hard-coded x86-only list).
+genrule(
+    name = "syscall_names_h",
+    outs = ["syscall_names.h"],
+    cmd = "( echo '/* generated from <sys/syscall.h> */';" +
+          " echo 'static const char *const syscall_names[] = {';" +
+          " printf '#include <sys/syscall.h>\\n' | cc -E -dM -x c - |" +
+          " sed -n 's/^#define __NR_\\([a-z0-9_]*\\) \\([0-9][0-9]*\\)$$/\\t[\\2] = \"\\1\",/p' | sort -u;" +
+          " echo '};' ) > $@",
+)
+
 cc_library(
     name = "observer_skel",
-    hdrs = [":observer_skel_h"],
+    hdrs = [
+        ":observer_skel_h",
+        ":syscall_names_h",
+    ],
     includes = ["."],
 )
 
