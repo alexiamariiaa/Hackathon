@@ -61,7 +61,7 @@ def timeline(path, pid, rows):
     save(path.with_name(f"{path.stem}-{pid}-timeline.svg"), 772, body)
 
 
-def graph(path, edges):
+def graph(path, edges, names):
     # Merge histograms across intervals before estimating full-run percentiles.
     body = [label(32, 40, "Treziri între procese", 24, bold=700),
             label(32, 67, "Sursa trezirii → procesul programat pe CPU. Întârzierile sunt în µs.", 14, MUTED)]
@@ -78,7 +78,11 @@ def graph(path, edges):
         y = 133 + i * 110
         for x, pid in [(32, src), (838, dst)]:
             body.append(f'<rect x="{x}" y="{y-27}" width="170" height="54" rx="8" fill="#e1eff8"/>')
-            body.append(label(x + 85, y + 6, f"PID {pid}", 16, INK, "middle", 700))
+            if pid in names:
+                body.append(label(x + 85, y - 3, names[pid], 14, INK, "middle", 700))
+                body.append(label(x + 85, y + 16, f"PID {pid}", 12, MUTED, "middle"))
+            else:
+                body.append(label(x + 85, y + 6, f"PID {pid}", 16, INK, "middle", 700))
         body += [f'<path d="M218 {y}H818m-10 -6 10 6 -10 6" fill="none" stroke="#087665" stroke-width="2.5"/>',
                  label(520, y - 12, f"{n} treziri   ·   {migrations} migrări   ·   medie {mean:.1f}", 15, INK, "middle", 600),
                  label(520, y + 24, f"p95 ≈ {pct(hist, .95):.1f}   /   p99 ≈ {pct(hist, .99):.1f}", 14, MUTED, "middle")]
@@ -87,8 +91,11 @@ def graph(path, edges):
 
 def render(path):
     samples, edges, alerts = defaultdict(list), defaultdict(list), Counter()
+    names = {}
     for line in path.read_text().splitlines():
         obj = json.loads(line)
+        if obj.get("event") == "exec":
+            names[obj["pid"]] = obj["comm"]
         if obj.get("event") == "slow_syscall":
             alerts[obj["pid"]] += 1
         if obj.get("event") != "sample":
@@ -101,7 +108,7 @@ def render(path):
     for pid, rows in samples.items():
         timeline(path, pid, rows)
     if edges:
-        graph(path, edges)
+        graph(path, edges, names)
 
 
 if __name__ == "__main__":

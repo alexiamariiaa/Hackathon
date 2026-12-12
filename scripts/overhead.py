@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Benchmark observer overhead across profiles on the same 100-message UNIX consumer."""
 import argparse
-import os, select
+from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import random
+import select
 import statistics
 import subprocess as sp
 import tempfile
 import time
 
-from check import ROOT, command, send_observer_signal, validate, wait_ready
+from check import ROOT, command, stop_observer, stop_target, validate, wait_ready
 
 WORK = ROOT / "market-data/unix-sock"
 BIN = ROOT / "bazel-bin/market-data"
@@ -27,26 +29,38 @@ PROFILES = {
 }
 
 
+def stop_server(server):
+    if server.poll() is None:
+        stop_target(server)
+        # Clean up only the socket left behind by a server we had to terminate.
+        if SOCKET.is_socket():
+            SOCKET.unlink(missing_ok=True)
+
+
 def trial(name, tmp):
     # Do not interfere with another run using the same UNIX socket path.
     if SOCKET.exists():
-        raise RuntimeError(f"Socket ocupat: {SOCKET}")
-    server = sp.Popen([BIN / "md-unix-producer"], cwd=WORK, stdout=sp.DEVNULL)
-    client = obs = None
+        raise RuntimeError(f"Socket already in use: {SOCKET}")
+    obs = None
     log, output = tmp / "diag", tmp / "capture"
-    try:
+    with ExitStack() as cleanup:
+        server = sp.Popen([BIN / "md-unix-producer"], cwd=WORK, stdout=sp.DEVNULL,
+                          start_new_session=True)
+        cleanup.callback(stop_server, server)
         until = time.monotonic() + 3
         while not SOCKET.exists() and time.monotonic() < until and server.poll() is None:
             time.sleep(.005)
         if not SOCKET.exists():
-            raise RuntimeError("Producătorul nu a pornit")
+            raise RuntimeError("Producer did not start")
         # Use the same pre-exec barrier for every profile, including the bare baseline.
         client = sp.Popen(["bash", "-c", 'read -r; exec "$0"', BIN / "md-unix-consumer"],
-                          cwd=WORK, stdin=sp.PIPE, stdout=sp.DEVNULL)
+                          cwd=WORK, stdin=sp.PIPE, stdout=sp.DEVNULL, start_new_session=True)
+        cleanup.callback(stop_target, client)
         with log.open("w") as err, output.open("w") as out:
             if name != "bare":
                 obs = sp.Popen(command("-i", ".1", *PROFILES[name], client.pid),
                                stdout=out, stderr=err)
+                cleanup.callback(stop_observer, obs)
                 wait_ready(obs, log)
             # Open pidfd before starting the timer so this syscall is excluded from the measurement.
             fd = os.pidfd_open(client.pid)
@@ -60,9 +74,9 @@ def trial(name, tmp):
             finally:
                 os.close(fd)
             if not ready or client.wait():
-                raise RuntimeError("Consumatorul a eșuat")
+                raise RuntimeError("Consumer failed")
             if server.wait(timeout=3):
-                raise RuntimeError("Producătorul a eșuat")
+                raise RuntimeError("Producer failed")
             if obs and obs.wait(timeout=4):
                 raise RuntimeError(log.read_text())
         result = {"ms": elapsed, "updates_per_s": 100000 / elapsed}
@@ -76,21 +90,6 @@ def trial(name, tmp):
             result["alerts"] = sum(json.loads(l).get("event") == "slow_syscall"
                                    for l in output.read_text().splitlines())
         return result
-    finally:
-        # The observer runs under sudo (root), so signal it via sudo kill.
-        if obs and obs.poll() is None:
-            send_observer_signal(obs)
-            obs.wait(timeout=3)
-        killed_server = False
-        for proc in (client, server):
-            if proc and proc.poll() is None:
-                if proc is server:
-                    killed_server = True
-                proc.terminate()
-                proc.wait(timeout=3)
-        # If we force-killed our own server, clean up the leftover UNIX socket file.
-        if killed_server and SOCKET.exists():
-            SOCKET.unlink(missing_ok=True)
 
 
 def main():
@@ -98,7 +97,7 @@ def main():
     parser.add_argument("--trials", default=5, type=int)
     args = parser.parse_args()
     if args.trials < 1:
-        parser.error("Numărul de repetări trebuie să fie pozitiv")
+        parser.error("The number of trials must be positive")
     runs = {k: [] for k in PROFILES}
     rng = random.Random(42)
     with tempfile.TemporaryDirectory() as tmp:

@@ -6,6 +6,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 export PATH=$HOME/.local/bin:$PATH
+export LC_ALL=C
 bazel build //... >/dev/null 2>&1
 
 exp=$root/results/experiments
@@ -21,7 +22,9 @@ median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
 hogs=()
 opid=
 stop_hogs() {
-	[ ${#hogs[@]} -eq 0 ] || kill "${hogs[@]}" 2>/dev/null || true
+	[ ${#hogs[@]} -gt 0 ] || return 0
+	kill "${hogs[@]}" 2>/dev/null || true
+	wait "${hogs[@]}" 2>/dev/null || true
 	hogs=()
 }
 cleanup() {
@@ -34,6 +37,7 @@ cleanup() {
 	if [ -n "${opid:-}" ]; then
 		$sudo kill "$opid" 2>/dev/null || true
 	fi
+	wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -84,7 +88,7 @@ for k in 1 2 3; do
 		kill -0 "$opid" 2>/dev/null || break
 		sleep 0.02
 	done
-	grep -q "^Watching PID" "$log" || { echo "Observer indisponibil" >&2; exit 1; }
+	grep -q "^Watching PID" "$log" || { echo "Observer did not start" >&2; exit 1; }
 	s=$(now); kill -CONT "$pid"; wait "$pid"; e=$(now)
 	ebpf+=("$(elapsed "$s" "$e")")
 	pid=

@@ -13,7 +13,7 @@ import sys
 IPCS = ["shm", "unix", "net"]
 WORKLOADS = ["market-data", "cpu-intensive", "io-intensive"]
 COLORS = ["#4C78A8", "#F58518", "#54A24B", "#E45756", "#72B7B2", "#B279A2"]
-BUCKETS = ["<10us", "<100us", "<1ms", "<10ms", ">=10ms"]
+BUCKETS = ["<10 µs", "10–100 µs", "100 µs–1 ms", "1–10 ms", "≥10 ms"]
 
 
 def load(path):
@@ -52,10 +52,10 @@ def pct(hist, p, cap=None):
         if cum + c >= target:
             low = upper / 2 if upper > 0.002 else 0.0
             if cap is not None:
-                upper = min(upper, cap)
+                low, upper = min(low, cap), min(upper, cap)
             return low + (upper - low) * (target - cum) / c
         cum += c
-    return hist[-1][0]
+    return hist[-1][0] if cap is None else min(hist[-1][0], cap)
 
 
 def summarize(samples):
@@ -110,6 +110,14 @@ def esc(t):
     return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def compact(value):
+    """Keep adjacent labels short without switching to scientific notation."""
+    for divisor, suffix in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
+        if value >= divisor:
+            return f"{value / divisor:.3g}{suffix}"
+    return f"{value:.3g}"
+
+
 def svg(w, h, body, title):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
             f'viewBox="0 0 {w} {h}" font-family="sans-serif" font-size="12">'
@@ -121,13 +129,19 @@ def svg(w, h, body, title):
 def bar_chart(path, title, groups, series, values, ylabel, log=False,
               stacked=False):
     """values[g][s]; grouped (or stacked) bars."""
-    W, H, L, R, T, B = 760, 380, 70, 150, 40, 60
+    # Budget room for the longest category and for values above adjacent bars.
+    L, R, T, B = 72, 152, 48, 48
+    group_width = max([len(g) * 7 + 16 for g in groups] + [0])
+    if not stacked:
+        group_width = max(group_width, 43 * len(series))
+    W, H = L + max(640, group_width * len(groups)) + R, 408
     pw, ph = W - L - R, H - T - B
     vals = [v for row in values for v in row if v is not None]
-    vmax = max([sum(r) for r in values] if stacked else vals or [1]) or 1
+    vmax = max(([sum(r) for r in values] if stacked else vals) or [1]) or 1
     if log:
         vmin = min([v for v in vals if v > 0] or [1])
-        lo, hi = math.floor(math.log10(vmin)), math.ceil(math.log10(vmax))
+        # Start below the smallest value so its bar never has zero height.
+        lo, hi = math.ceil(math.log10(vmin)) - 1, math.ceil(math.log10(vmax))
         hi = hi if hi > lo else lo + 1
         ymap = lambda v: T + ph - (ph * (math.log10(v) - lo) / (hi - lo)
                                    if v > 0 else 0)
@@ -142,7 +156,7 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
         y = ymap(t)
         b.append(f'<line x1="{L}" x2="{L + pw}" y1="{y:.1f}" y2="{y:.1f}" '
                  f'stroke="#ddd"/><text x="{L - 6}" y="{y + 4:.1f}" '
-                 f'text-anchor="end">{t:g}</text>')
+                 f'text-anchor="end">{compact(t)}</text>')
     gw = pw / max(1, len(groups))
     for gi, g in enumerate(groups):
         x0 = L + gi * gw
@@ -169,7 +183,7 @@ def bar_chart(path, title, groups, series, values, ylabel, log=False,
                 b.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(0.5, bw - 2):.1f}" '
                          f'height="{T + ph - y:.1f}" fill="{COLORS[si % 6]}"/>'
                          f'<text x="{x + bw / 2 - 1:.1f}" y="{y - 3:.1f}" '
-                         f'text-anchor="middle" font-size="10">{v:.3g}</text>')
+                         f'text-anchor="middle" font-size="10">{compact(v)}</text>')
     for si, s in enumerate(series):
         y = T + 10 + si * 18
         b.append(f'<rect x="{L + pw + 15}" y="{y}" width="12" height="12" '
@@ -250,7 +264,7 @@ def main():
 
     lat = [w for w in WORKLOADS if any((get(w, i) or {}).get("msgs")
                                        for i in IPCS)]
-    groups = [f"{w}/{i}" for w in lat for i in IPCS]
+    groups = [f"{w.split('-')[0]}/{i}" for w in lat for i in IPCS]
     bar_chart(os.path.join(out, "e2e_latency.svg"),
               "Market update latency, producer -> consumer (uprobe)", groups,
               ["p50", "p99"],
@@ -265,7 +279,7 @@ def main():
     groups = [f"{w.split('-')[0]}/{i}" for w in WORKLOADS for i in IPCS]
     bar_chart(os.path.join(out, "offcpu.svg"),
               "Where the consumer's time goes", groups,
-              ["on CPU", "runnable (waiting for CPU)", "blocked"],
+              ["on CPU", "waiting for CPU", "blocked"],
               [[(get(w, i) or {}).get("cpu_ms"), (get(w, i) or {}).get("runq_ms"),
                 (get(w, i) or {}).get("blocked_ms")]
                for w in WORKLOADS for i in IPCS], "ms (log)", log=True)
@@ -315,8 +329,8 @@ def main():
             n)):
         s = data[name]
         h = s["hist"]
-        ext = ("| {cpu_avg:.0f} | {csw} ({invol}) | {runq_ms:.1f} | "
-               "{blocked_ms:.0f} | {faults} | {msgs} | ".format(**s) +
+        ext = ("| {cpu_avg:.1f} | {csw} ({invol}) | {runq_ms:.1f} | "
+               "{blocked_ms:.1f} | {faults} | {msgs} | ".format(**s) +
                (f"{s['e2e_p50']:.0f}/{s['e2e_p99']:.0f}" if s["msgs"] else "-") +
                " | " + ", ".join(f"{k} {v}" for k, v in s["top"]) + " |"
                ) if "cpu_avg" in s else "| | | | | | | | |"

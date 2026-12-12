@@ -1,5 +1,5 @@
 /* Extensions included after the common helper functions of observer.bpf.c. */
-const volatile bool basic_only, collect_details;
+const volatile bool basic_only, collect_details, collect_slowest;
 __u64 epoch, dropped, map_failures, stop_failures;
 
 #define HASH_MAP(name, key_t, value_t, limit, type_id) \
@@ -11,8 +11,10 @@ struct {                                              \
 } name SEC(".maps")
 
 HASH_MAP(slowest, __u32, struct slow_pair, MAX_TARGETS, BPF_MAP_TYPE_PERCPU_HASH);
-HASH_MAP(resources, struct resource_key, struct io_total, 4096, BPF_MAP_TYPE_HASH);
-HASH_MAP(inflight, __u64, struct disk_start, 16384, BPF_MAP_TYPE_HASH);
+/* Closed descriptors are not reported, so a long-lived target reclaims cold keys. */
+HASH_MAP(resources, struct resource_key, struct io_total, MAX_RESOURCES, BPF_MAP_TYPE_LRU_HASH);
+/* An aborted request may never complete. Reclaim cold keys under pressure. */
+HASH_MAP(inflight, __u64, struct disk_start, 16384, BPF_MAP_TYPE_LRU_HASH);
 HASH_MAP(disks, struct disk_key, struct disk_total, 128, BPF_MAP_TYPE_HASH);
 
 static const struct slow_pair empty_pair;
@@ -128,6 +130,10 @@ int BPF_PROG(on_issue, struct request *rq)
 {
 	__u64 key = (__u64)rq;
 	struct gendisk *disk = BPF_CORE_READ(rq, q, disk);
+
+	/* Passthrough queues have no disk to attribute the request to. */
+	if (!disk)
+		return 0;
 	struct disk_key dev = { BPF_CORE_READ(disk, major), BPF_CORE_READ(disk, first_minor) };
 	struct disk_total *v = bpf_map_lookup_elem(&disks, &dev);
 	struct disk_start st = { bpf_ktime_get_ns(), dev.major, dev.minor };
@@ -143,16 +149,12 @@ int BPF_PROG(on_issue, struct request *rq)
 	/* Check whether this request pointer is already present in the inflight map. */
 	struct disk_start *old = bpf_map_lookup_elem(&inflight, &key);
 
-	if (old) {
-		/* If the existing entry is older than 300s, a previous request was likely
-		 * aborted without block_rq_complete and the slab address was reused: overwrite it. */
-		if (st.ts > old->ts && st.ts - old->ts > MAX_MSG_AGE_NS)
-			bpf_map_update_elem(&inflight, &key, &st, BPF_ANY);
-		else
-			/* Otherwise it is a genuine reissue: keep the original start timestamp. */
-			__sync_fetch_and_add(&v->reissues, 1);
-	} else if (bpf_map_update_elem(&inflight, &key, &st, BPF_NOEXIST)) {
-		/* Inflight map is full; report the failure in observer_health. */
+	/* Keep the first issue time for retries. A different device or a very
+	 * old timestamp suggests address reuse after an aborted request. */
+	if (old && old->major == dev.major && old->minor == dev.minor &&
+	    st.ts >= old->ts && st.ts - old->ts <= MAX_MSG_AGE_NS) {
+		__sync_fetch_and_add(&v->reissues, 1);
+	} else if (bpf_map_update_elem(&inflight, &key, &st, BPF_ANY)) {
 		count_failure();
 	}
 	return 0;
@@ -166,19 +168,21 @@ int BPF_PROG(on_complete, struct request *rq, blk_status_t status, unsigned int 
 	struct disk_total *v;
 	__u64 now = bpf_ktime_get_ns();
 
-	/* On a partial completion the request is still in flight; wait for the final chunk. */
-	if (!st || bytes < BPF_CORE_READ(rq, __data_len))
+	if (!st)
 		return 0;
 	struct disk_key dev = { st->major, st->minor };
 
 	v = bpf_map_lookup_elem(&disks, &dev);
+	if (v && status)
+		__sync_fetch_and_add(&v->errors, 1);
+	/* On a partial completion the request is still in flight; wait for the final chunk. */
+	if (bytes < BPF_CORE_READ(rq, __data_len))
+		return 0;
 	if (v && now >= st->ts) {
 		__u32 b = log2_bucket(now - st->ts);
 
 		if (b < LOG2_BUCKETS)
 			__sync_fetch_and_add(&v->hist[b], 1);
-		if (status)
-			__sync_fetch_and_add(&v->errors, 1);
 	}
 	bpf_map_delete_elem(&inflight, &key);
 	return 0;

@@ -9,7 +9,7 @@ static bool partial;
 static void print_slowest(pid_t pid)
 {
 	struct slow_call best[SLOW_N] = {};
-	int n = opt.top_n < SLOW_N ? opt.top_n : SLOW_N;
+	int n = !slow_cpu ? 0 : (opt.top_n < SLOW_N ? opt.top_n : SLOW_N);
 	char name[32];
 
 	fprintf(out, ",\"slowest_calls\":[");
@@ -42,11 +42,14 @@ static void print_slowest(pid_t pid)
 	fprintf(out, "]");
 }
 
-/* Keep the previous snapshot locally; never reset a counter the kernel is mutating. */
+/* Keep the previous snapshot locally; never reset a counter the kernel is mutating.
+ * Twice the map size leaves room for keys the kernel evicted since the last walk. */
 static struct {
 	struct resource_key key;
 	struct io_total prev;
-} io_cache[4096];
+	bool seen;
+} io_cache[2 * MAX_RESOURCES];
+static unsigned int io_used;
 
 static const char *kind_name(__u32 mode)
 {
@@ -60,6 +63,48 @@ static const char *kind_name(__u32 mode)
 	}
 }
 
+/* Find the cached snapshot for a key, or start one from zero. Entries stay contiguous. */
+static struct io_total *io_snapshot(const struct resource_key *k)
+{
+	unsigned int i;
+
+	for (i = 0; i < io_used; i++)
+		if (!memcmp(k, &io_cache[i].key, sizeof(*k)))
+			break;
+	if (i == ARRAY_SIZE(io_cache))
+		return NULL;
+	if (i == io_used) {
+		io_cache[i].key = *k;
+		io_cache[i].prev = (struct io_total){};
+		io_used++;
+	}
+	io_cache[i].seen = true;
+	return &io_cache[i].prev;
+}
+
+/* Drop this PID's snapshots, optionally keeping the ones found by the last walk. */
+static void io_prune(pid_t pid, bool keep_seen)
+{
+	for (unsigned int i = 0; i < io_used; ) {
+		if (io_cache[i].key.tgid != (__u32)pid) {
+			i++;
+		} else if (keep_seen && io_cache[i].seen) {
+			io_cache[i++].seen = false;
+		} else {
+			/* Swap in the last live entry and examine this slot again. */
+			io_cache[i] = io_cache[--io_used];
+		}
+	}
+}
+
+/* A key evicted under pressure restarts from zero when the resource is used again. */
+static bool io_restarted(const struct io_total *v, const struct io_total *p)
+{
+	return v->reads < p->reads || v->writes < p->writes ||
+	       v->read_bytes < p->read_bytes || v->write_bytes < p->write_bytes ||
+	       v->syncs < p->syncs || v->errors < p->errors;
+}
+
 static void print_resources(pid_t pid)
 {
 	int fd = bpf_map__fd(skel->maps.resources);
@@ -67,43 +112,27 @@ static void print_resources(pid_t pid)
 	bool first = true;
 
 	fprintf(out, ",\"io_by_resource\":[");
-	while (!bpf_map_get_next_key(fd, prev, &next)) {
+	/* An eviction during the walk can restart it, so bound the number of steps. */
+	for (unsigned int n = 0; n < ARRAY_SIZE(io_cache) &&
+	     !bpf_map_get_next_key(fd, prev, &next); n++) {
 		struct io_total v, *p;
-		unsigned int i;
 
 		k = next;
 		prev = &k;
 		if (k.tgid != (__u32)pid)
 			continue;
 		if (bpf_map_lookup_elem(fd, &k, &v)) {
+			if (errno != ENOENT)
+				read_errors++;
+			continue;
+		}
+		p = io_snapshot(&k);
+		if (!p) {
 			read_errors++;
 			continue;
 		}
-		/* Scan the full io_cache to find the previous snapshot for this key.
-		 * Do not stop at the first empty slot (tgid == 0): if another PID exited
-		 * and cleared slot 0, this PID's entry could live further down (e.g. slot 1).
-		 * Remember the first empty slot as a fallback only if the key is genuinely new. */
-		int slot = -1;
-
-		for (i = 0; i < 4096; i++) {
-			if (!io_cache[i].key.tgid) {
-				/* Found an empty slot; keep it only if we haven't seen one yet. */
-				if (slot < 0)
-					slot = (int)i;
-			} else if (!memcmp(&k, &io_cache[i].key, sizeof(k))) {
-				/* Exact key match found -> stop and reuse its slot. */
-				slot = (int)i;
-				break;
-			}
-		}
-		if (slot < 0) {
-			/* Local cache of 4096 entries is completely full. */
-			read_errors++;
-			continue;
-		}
-		/* Store key in the chosen slot (if new, prev is already zero) and grab previous totals. */
-		io_cache[slot].key = k;
-		p = &io_cache[slot].prev;
+		if (io_restarted(&v, p))
+			*p = (struct io_total){};
 		if (!memcmp(&v, p, sizeof(v)))
 			continue;
 		fprintf(out, "%s{\"type\":\"%s\",\"fd\":%u,\"dev\":%u,\"inode\":%llu,"
@@ -115,6 +144,7 @@ static void print_resources(pid_t pid)
 		first = false;
 		*p = v;
 	}
+	io_prune(pid, true);
 	fprintf(out, "]");
 }
 
@@ -122,30 +152,27 @@ static void release_resources(pid_t pid)
 {
 	int fd = bpf_map__fd(skel->maps.resources);
 	struct resource_key del[256];
-	int n;
+	unsigned int n;
 
-	/* 1. Clear all user-space io_cache entries belonging to this PID. */
-	for (int i = 0; i < 4096; i++) {
-		if (io_cache[i].key.tgid == (__u32)pid)
-			memset(&io_cache[i], 0, sizeof(io_cache[i]));
-	}
-	/* 2. Walk the kernel BPF `resources` map directly and delete all keys for this PID
-	 * in batches of 256 (even if the process exited before ever reaching io_cache).
-	 * Collect keys first so we never mutate the map while iterating it. */
+	io_prune(pid, false);
+	/* Collect keys before deleting them to avoid restarting the kernel map walk. */
 	do {
 		struct resource_key k, next, *prev = NULL;
 
 		n = 0;
-		while (n < 256 && !bpf_map_get_next_key(fd, prev, &next)) {
+		while (n < ARRAY_SIZE(del) && !bpf_map_get_next_key(fd, prev, &next)) {
 			k = next;
 			prev = &k;
 			if (k.tgid == (__u32)pid)
 				del[n++] = k;
 		}
-		for (int i = 0; i < n; i++)
-			bpf_map_delete_elem(fd, &del[i]);
-	} while (n == 256);
-	/* 3. Remove the per-PID slowest-calls map entry as well. */
+		for (unsigned int i = 0; i < n; i++) {
+			if (bpf_map_delete_elem(fd, &del[i]) && errno != ENOENT) {
+				read_errors++;
+				return;
+			}
+		}
+	} while (n == ARRAY_SIZE(del));
 	bpf_map_delete_elem(bpf_map__fd(skel->maps.slowest), &pid);
 }
 
@@ -154,16 +181,16 @@ static struct {
 	__u32 from, to;
 	struct edge stats;
 } edges[4096];
-static int edge_count;
+static unsigned int edge_count;
 
 static void add_wake(const struct event *ev)
 {
-	int i;
+	unsigned int i;
 
 	for (i = 0; i < edge_count; i++)
 		if (edges[i].from == ev->parent_tgid && edges[i].to == ev->tgid)
 			break;
-	if (i == 4096) {
+	if (i == ARRAY_SIZE(edges)) {
 		read_errors++;
 		return;
 	}
@@ -187,7 +214,7 @@ static void print_wakes(pid_t pid)
 	bool first = true;
 
 	fprintf(out, ",\"wake_edges\":[");
-	for (int i = 0; i < edge_count; i++) {
+	for (unsigned int i = 0; i < edge_count; i++) {
 		struct edge *s = &edges[i].stats;
 
 		if (edges[i].to != (__u32)pid)

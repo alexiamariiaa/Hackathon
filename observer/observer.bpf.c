@@ -15,8 +15,6 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-/* Active target PIDs live in the `targets` hash map. */
-const volatile __u32 target_tgid;
 /* Alert threshold in nanoseconds; 0 disables slow-syscall alerts. */
 const volatile __u64 alert_ns;
 const volatile __u32 return_nr = ~0U;
@@ -190,12 +188,31 @@ static __always_inline struct tstate *get_tstate(__u32 tid, __u32 tgid,
 	}
 	t->tgid = tgid;
 	if (running) {
-		t->on_cpu = 1;
 		t->on_ts = now;
+		barrier();
+		t->on_cpu = 1;
 	} else {
 		t->off_ts = now; /* First observation occurs while off-CPU. */
 	}
 	return t;
+}
+
+/* Use the same error accounting when a successful exec changes the syscall's TID. */
+static __always_inline void save_start(__u64 pid_tgid, __u64 ts)
+{
+	struct syscall_stats *s;
+	struct ext_stats *e;
+
+	if (!bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY))
+		return;
+	s = this_cpu_stats();
+	if (s)
+		s->start_failures++;
+	if (!basic_only) {
+		e = get_ext(pid_tgid >> 32);
+		if (e)
+			e->sc_start_failures++;
+	}
 }
 
 /* System call entry and exit hooks. */
@@ -204,8 +221,6 @@ SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct syscall_stats *s;
-	struct ext_stats *e;
 	struct tstate *t;
 	__u64 ts;
 
@@ -213,32 +228,25 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 		return 0;
 
 	ts = bpf_ktime_get_ns();
-	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
-		s = this_cpu_stats();
-		if (s)
-			s->start_failures++;
-		if (basic_only)
-			return 0;
-		e = get_ext(pid_tgid >> 32);
-		if (e)
-			e->sc_start_failures++;
-	}
+	save_start(pid_tgid, ts);
 
 	/* In --basic mode or without sched_switch, skip creating/updating thread state. */
 	if (basic_only || !sched_active)
 		return 0;
-	/* Snapshot thread counters at syscall entry to explain slow syscall latency on exit. */
 	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, ts);
-	if (t) {
-		t->sc_start = ts;
-		t->sc_nr = (__u32)ctx->id;
-		if (collect_details) {
-			__u32 nr = t->sc_nr;
-			__u8 *cls = bpf_map_lookup_elem(&sc_class, &nr);
+	if (!t)
+		return 0;
+	if (collect_details) {
+		__u32 nr = (__u32)ctx->id;
+		__u8 *cls = bpf_map_lookup_elem(&sc_class, &nr);
 
-			if (cls && *cls)
-				identify_fd(t, ctx->args[0]);
-		}
+		t->sc_start = ts;
+		t->sc_nr = nr;
+		if (cls && *cls)
+			identify_fd(t, ctx->args[0]);
+	}
+	/* Only alerts need per-thread snapshots at every syscall entry. */
+	if (alert_ns) {
 		t->snap_blocked_ns = t->blocked_ns;
 		t->snap_runq_ns = t->runq_ns;
 		t->snap_preemptions = t->preemptions;
@@ -257,7 +265,7 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	struct sc_key key;
 	struct ext_stats *e = get_ext(tgid);
 	struct sc_val *v;
-	struct tstate *t;
+	struct tstate *t = NULL;
 	struct event *ev;
 	__u8 *cls;
 
@@ -276,16 +284,13 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	/* Skip detailed per-syscall/I/O/alert tracking when disabled (e.g. --profile sched). */
 	if (!collect_details)
 		return;
-	/* Clamp syscall number to MAX_SYSCALL_NR - 1 ("other") BEFORE building the
-	 * per_syscall map key and calling record_slow(). Otherwise any nr >= 512 (or -1)
-	 * would be stored under an out-of-range key that main.c ignores on read and leaks on cleanup. */
+	/* Use the same "other" slot for reporting and cleanup of unknown numbers. */
 	if (nr >= MAX_SYSCALL_NR)
-		nr = MAX_SYSCALL_NR - 1; /* out-of-range syscall numbers */
-	/* Build the {PID, syscall_nr} key now that nr is guaranteed to be in [0, 511]. */
+		nr = MAX_SYSCALL_NR - 1;
 	key.tgid = tgid;
 	key.nr = nr;
-	/* Track whether this call belongs in the per-interval slowest-calls list. */
-	record_slow(tgid, tid, nr, duration, ret);
+	if (collect_slowest)
+		record_slow(tgid, tid, nr, duration, ret);
 	/* Cumulative statistics grouped by syscall type. */
 	v = bpf_map_lookup_elem(&per_syscall, &key);
 	if (!v) {
@@ -332,7 +337,8 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	/* Slow-syscall alerts carry only the counter deltas accumulated during this call. */
 	if (!alert_ns || duration < alert_ns)
 		return;
-	t = bpf_map_lookup_elem(&threads, &tid);
+	if (!t)
+		t = bpf_map_lookup_elem(&threads, &tid);
 	ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
 	if (!ev) {
 		__sync_fetch_and_add(&dropped, 1);
@@ -495,7 +501,9 @@ int on_thread_exit(void *ctx)
 		commit_cpu(e, t, bpf_ktime_get_ns());
 
 	if (!is_target(pid_tgid)) {
-		/* Another thread already removed this process from the targets map. */
+		/* Multiple threads can see live == 0 during exit_group. */
+		if (t && e && t->tgid == tgid)
+			emit_lifecycle(EV_THREAD_EXIT, tgid, tid);
 		if (t)
 			bpf_map_delete_elem(&threads, &tid);
 		return 0;
@@ -543,24 +551,49 @@ int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
 	return 0;
 }
 
+/* A worker that execs becomes the leader. sys_exit will use its new TID,
+ * and no later exit event will retire the old keys. */
+static __always_inline void move_exec_state(__u32 tgid, __u32 old_tid)
+{
+	__u64 old_key = ((__u64)tgid << 32) | old_tid;
+	__u64 new_key = ((__u64)tgid << 32) | tgid;
+	__u64 *start = bpf_map_lookup_elem(&syscall_start, &old_key);
+	struct tstate *t;
+
+	if (start) {
+		__u64 ts = *start;
+
+		bpf_map_delete_elem(&syscall_start, &old_key);
+		save_start(new_key, ts);
+	}
+	if (!sched_active)
+		return;
+	t = bpf_map_lookup_elem(&threads, &old_tid);
+	if (t) {
+		struct tstate state = *t;
+
+		bpf_map_delete_elem(&threads, &old_tid);
+		if (bpf_map_update_elem(&threads, &tgid, &state, BPF_ANY))
+			count_failure();
+	}
+}
+
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid,
 	     struct linux_binprm *bprm)
 {
 	__u32 tgid = p->tgid, old_tid = old_pid;
-	__u64 old_key = ((__u64)tgid << 32) | old_tid;
 	struct event *ev;
 
 	if (!is_target_tgid(tgid))
 		return 0;
+	if (old_tid != tgid)
+		move_exec_state(tgid, old_tid);
+	if (!sched_active)
+		return 0;
 
 	/* After exec, RSS counters from the previous memory image are no longer valid. */
 	bpf_map_delete_elem(&rss, &tgid);
-	/* A non-leader thread calling exec takes over the main thread's TID. */
-	if (old_tid != p->pid) {
-		bpf_map_delete_elem(&threads, &old_tid);
-		bpf_map_delete_elem(&syscall_start, &old_key);
-	}
 
 	ev = reserve_event(EV_EXEC, tgid, p->pid);
 	if (!ev)
@@ -598,13 +631,16 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 				/* A preempted thread may already have changed state before blocking. */
 				e->involuntary_switches++;
 				t->preemptions++;
-				t->off_kind = OFF_RUNNABLE;
 				t->runnable_ts = now;
+				barrier();
+				t->off_kind = OFF_RUNNABLE;
 				t->woken = 0;
-				BPF_CORE_READ_STR_INTO(&t->culprit, next, comm);
+				if (alert_ns)
+					BPF_CORE_READ_STR_INTO(&t->culprit, next, comm);
 			} else {
 				e->voluntary_switches++;
 				t->voluntary++;
+				barrier();
 				t->off_kind = OFF_BLOCKED;
 			}
 		}
@@ -631,6 +667,7 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 				if (t->woken && t->waker) {
 					struct event *ev = reserve_event(EV_WAKE, ntgid, ntid);
 
+					e->cross_wakeups++;
 					if (ev) {
 						ev->parent_tgid = t->waker;
 						ev->dur_ns = d;
@@ -647,8 +684,9 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			if (t->off_kind != OFF_NONE && now > t->off_ts)
 				hist_add(e->off_log2, now - t->off_ts);
 			t->off_kind = OFF_NONE;
-			t->on_cpu = 1;
 			t->on_ts = now;
+			barrier();
+			t->on_cpu = 1;
 		}
 	}
 	return 0;
@@ -656,16 +694,16 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 
 static __always_inline void on_wakeup_common(struct task_struct *p, bool new)
 {
-	__u32 tgid = p->tgid, tid = p->pid;
-	__u64 now = bpf_ktime_get_ns();
-	__u32 waker = bpf_get_current_pid_tgid() >> 32;
+	__u32 tgid = p->tgid, waker;
+	__u64 now;
 	struct ext_stats *e;
 	struct tstate *t;
 
 	if (!is_target_tgid(tgid))
 		return;
+	now = bpf_ktime_get_ns();
 	e = get_ext(tgid);
-	t = get_tstate(tid, tgid, false, now);
+	t = get_tstate(p->pid, tgid, false, now);
 	if (!e || !t || t->on_cpu)
 		return;
 
@@ -679,14 +717,15 @@ static __always_inline void on_wakeup_common(struct task_struct *p, bool new)
 	} else if (t->off_kind == OFF_RUNNABLE) {
 		return; /* Avoid resetting a runnable wait that already started. */
 	}
-	t->off_kind = OFF_RUNNABLE;
 	t->runnable_ts = now;
+	barrier();
+	t->off_kind = OFF_RUNNABLE;
 	t->woken = 1;
 	t->waker = 0;
+	waker = bpf_get_current_pid_tgid() >> 32;
 	if (waker != tgid && is_target_tgid(waker)) {
 		t->waker = waker;
 		t->wake_migrations = t->migrations;
-		e->cross_wakeups++;
 	}
 }
 
@@ -812,8 +851,10 @@ int on_rss_stat(struct trace_event_raw_rss_stat *ctx)
 		seed_rss(&seed);
 		bpf_map_update_elem(&rss, &tgid, &seed, BPF_NOEXIST);
 		r = bpf_map_lookup_elem(&rss, &tgid);
-		if (!r)
+		if (!r) {
+			count_failure();
 			return 0;
+		}
 	}
 	r->member[m] = ctx->size;
 	__sync_fetch_and_or(&r->seen, 1ULL << m);

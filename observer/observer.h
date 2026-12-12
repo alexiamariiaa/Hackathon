@@ -29,6 +29,7 @@ struct syscall_stats {
 
 /* Maximum number of processes observed simultaneously. */
 #define MAX_TARGETS 256
+#define MAX_RESOURCES 4096
 
 #define COMM_LEN 16
 
@@ -71,7 +72,7 @@ struct ext_stats {
 	__u64 off_blocked_ns;	/* Off-CPU time spent waiting on an event/resource. */
 	__u64 off_log2[LOG2_BUCKETS];	/* Complete off-CPU periods. */
 	__u64 wakeup_log2[LOG2_BUCKETS];/* Wakeup-to-schedule latency. */
-	__u64 cross_wakeups;	/* Wakeups triggered by another tracked process. */
+	__u64 cross_wakeups;	/* Scheduled after a wakeup by another tracked process. */
 
 	/* Memory metrics. */
 	__u64 faults;
@@ -146,7 +147,9 @@ struct edge {
 	__u64 count, total_ns, migrated, hist[LOG2_BUCKETS];
 };
 
-/* Per-thread state tracked in kernel space. */
+/* Per-thread state tracked in kernel space. User space copies it without a lock,
+ * so on_cpu and off_kind stay before the timestamps they validate, and the kernel
+ * writes each timestamp before the flag that publishes it. */
 struct tstate {
 	__u32 tgid;
 	__u8 on_cpu;

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Regression tests for the eBPF observer and JSON schema validation (without modifying workloads)."""
 import argparse
+from collections import Counter
+from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,9 @@ def validate(path):
         assert sum(obj["syscall_duration_histogram"]) == n >= obj["syscall_errors"], loc
         if "observer_health" not in obj:
             continue
+        for edge in obj["wake_edges"]:
+            assert edge["to"] == obj["pid"], loc
+            assert edge["count"] == sum(n for _, n in edge["hist_us"]), loc
         assert obj["syscall_latency_us"]["count"] == n, loc
         assert obj["messages"] == obj["e2e_latency_us"]["count"], loc
         # Check percentile monotonicity and consistency of derived counters.
@@ -59,10 +64,21 @@ def matrix(folder):
                 path = folder / f"{workload}-{ipc}-{role}.json"
                 rows = validate(path)
                 events = [json.loads(line) for line in path.read_text().splitlines()]
+                assert all("syscall_counts" in r for r in rows), f"{path}: missing per-syscall counts"
+                # Check that the launcher traced the workload itself, including short-lived producers.
+                prefix = {"market-data": "md", "cpu-intensive": "cpuint", "io-intensive": "io"}[workload]
+                comm = f"{prefix}-{ipc}-{role}"[:15]  # Linux TASK_COMM_LEN includes the terminator.
+                pid = rows[0]["pid"]
+                assert all(r["pid"] == pid for r in rows), path
+                for kind in ("exec", "thread_exit"):
+                    assert any(e.get("event") == kind and e["pid"] == pid and e["comm"] == comm
+                               for e in events), f"{path}: missing {kind} for {comm}"
                 n = sum(r["syscall_count"] for r in rows)
                 assert n == sum(sum(r["syscall_counts"].values()) for r in rows), path
                 slow = sum(e["event"] == "slow_syscall" for e in events)
                 assert slow == sum(r["syscall_duration_histogram"][-1] for r in rows), path
+                io_ops = ("read_operations", "write_operations", "sync_operations", "io_errors")
+                assert sum(r["io_latency_us"]["count"] for r in rows) == sum(r[k] for r in rows for k in io_ops), path
                 # Reference workloads are single-threaded.
                 for r in rows:
                     assert r["off_cpu_time_ms"] <= r["interval_s"] * 1000 + 1, path
@@ -71,9 +87,13 @@ def matrix(folder):
                 expected = {"market-data": 100, "io-intensive": 10000}.get(workload, 0)
                 assert count == (expected if role == "consumer" else 0), path
                 stages = [r["message_stages"] for r in rows]
-                assert sum(s["map_set_us"]["count"] for s in stages) == count, path
+                expected_stages = {"map_set_us": count}
+                if ipc != "shm":
+                    expected_stages.update(publish_to_recv_us=count, recv_to_map_us=count)
                 if workload == "io-intensive" and role == "consumer":
-                    assert sum(s["publish_to_sync_us"]["count"] for s in stages) == count, path
+                    expected_stages.update(map_to_sync_start_us=count, sync_us=count, publish_to_sync_us=count)
+                for key, total in expected_stages.items():
+                    assert sum(s[key]["count"] for s in stages) == total, (path, key)
                 samples += len(rows)
                 calls += n
                 alerts += slow
@@ -93,6 +113,33 @@ def send_observer_signal(proc, sig=signal.SIGTERM):
         sp.run(["sudo", "-n", "kill", f"-{int(sig)}", str(proc.pid)], check=False)
 
 
+def stop_observer(proc):
+    if proc.poll() is None:
+        send_observer_signal(proc)
+        try:
+            proc.wait(timeout=4)
+        except sp.TimeoutExpired:
+            send_observer_signal(proc, signal.SIGKILL)
+            proc.wait(timeout=3)
+
+
+def stop_target(proc):
+    # Each test owns a session so a failed run can reap its peers, including forked children.
+    if proc.stdin:
+        with suppress(BrokenPipeError):
+            proc.stdin.close()
+    if proc.poll() is None:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(proc.pid, signal.SIGCONT)
+        try:
+            proc.wait(timeout=3)
+        except sp.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+
+
 def wait_ready(proc, log):
     # Poll a separate log file so the test cannot deadlock in readline().
     until = time.monotonic() + 10
@@ -110,11 +157,16 @@ r, w = os.pipe()
 a, b = os.pipe()
 child = os.fork()
 if child == 0:
+    os.close(w)
+    os.close(a)
     for _ in range(25):
-        os.read(r, 1)
+        if not os.read(r, 1):
+            break
         time.sleep(.002)
         os.write(b, b'x')
     os._exit(0)
+os.close(r)
+os.close(b)
 for _ in range(25):
     time.sleep(.002)
     os.write(w, b'x')
@@ -124,7 +176,7 @@ time.sleep(.45)
 """
 
 
-# Multi-threaded test to verify thread_start/thread_exit and threads-map cleanup.
+# Multi-threaded test: basic mode must stay silent, full mode must report each start and exit.
 THREADS = """
 import threading, time
 def worker():
@@ -133,6 +185,15 @@ ts = [threading.Thread(target=worker) for _ in range(3)]
 for t in ts: t.start()
 for t in ts: t.join()
 time.sleep(.25)
+"""
+
+# A non-leader exec changes the caller's TID between sys_enter and sys_exit.
+WORKER_EXEC = """
+import os, threading
+worker = threading.Thread(target=os.execv, args=("/bin/true", ["true"]))
+worker.start()
+worker.join()
+raise RuntimeError("exec failed")
 """
 
 # Multi-PID test where the child exits before the parent (verifies io_cache and release_resources).
@@ -153,17 +214,49 @@ time.sleep(.25)
 """
 
 
+# Each pipe has a new inode and two descriptors, so the resource map must reclaim old keys.
+MANY_PIPES = """
+import os
+for _ in range(6000):
+    r, w = os.pipe()
+    os.write(w, b'x')
+    os.read(r, 1)
+    os.close(r)
+    os.close(w)
+"""
+
+
+def pipe_reads(rows):
+    """Sum pipe reads, leaving out the stdin pipe used to release the target."""
+    return sum(v["read_bytes"] for r in rows for v in r["io_by_resource"]
+               if v["type"] == "pipe" and v["fd"] > 2)
+
+
 def live_tests(folder):
     folder.mkdir(exist_ok=True, parents=True)
+    p = sp.run(command("--help"), capture_output=True, timeout=5)
+    assert p.returncode == 0 and b"Usage" in p.stdout + p.stderr
+    # Leave an exited child unreaped. kill(pid, 0) alone accepts this PID.
+    with sp.Popen(["/bin/true"]) as zombie:
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+        p = sp.run(command("-d", ".1", zombie.pid), capture_output=True, timeout=5)
+        assert p.returncode and not p.stdout, "zombie target must be rejected"
     # Include 1e-400 (ERANGE underflow) to verify it is rejected rather than treated as infinite duration.
-    for args in (["-i", "nan"], ["-d", "inf"], ["-d", "1e-400"], ["-t", "-2"], ["-a", "-1"]):
+    for args in (["-i", "nan"], ["-d", "inf"], ["-d", "1e-400"], ["-d", "1e-20"],
+                 ["-t", "-2"], ["-a", "-1"]):
         p = sp.run(command(*args, os.getpid()), capture_output=True, timeout=5)
         assert p.returncode and b"Usage" in p.stderr, args
     with tempfile.TemporaryDirectory() as tmp:
-        # Verify rejecting identical paths for -o and -l.
+        # A bad log destination must not truncate an existing capture.
         same = Path(tmp) / "same.json"
-        p = sp.run(command("-o", same, "-l", same, os.getpid()), capture_output=True, timeout=5)
-        assert p.returncode != 0, "same output/log must fail"
+        same.write_text("sentinel")
+        alias = Path(tmp) / "alias"
+        alias.hardlink_to(same)
+        symlink = Path(tmp) / "symlink"
+        symlink.symlink_to(same)
+        for bad_log in (same, alias, symlink, Path(tmp) / "missing" / "log"):
+            p = sp.run(command("-o", same, "-l", bad_log, os.getpid()), capture_output=True, timeout=5)
+            assert p.returncode != 0 and same.read_text() == "sentinel", bad_log
 
         log = Path(tmp) / "observer.log"
         for name, args, script in [
@@ -171,17 +264,22 @@ def live_tests(folder):
             ("follow", ["-f", "-a", "1000", "-i", ".1", "-t", "3"], PING),
             ("duration", ["-i", "3", "-d", ".18"], PING),
             ("signal", ["-i", "3"], PING),
-            ("threads", ["-b", "-f", "-i", ".1"], THREADS),
+            ("threads_basic", ["-b", "-f", "-i", ".1"], THREADS),
+            ("threads_full", ["-i", ".1"], THREADS),
+            ("exec_basic", ["-b", "-i", ".1"], WORKER_EXEC),
+            ("exec_full", ["-i", ".1"], WORKER_EXEC),
             ("io_reuse", ["-f", "-i", ".1"], CHILD_EXITS_FIRST),
+            ("io_churn", ["-i", ".1"], MANY_PIPES),
         ]:
             # Start our own controlled test process and release it only after attaching.
             output = folder / "wakes.json" if name == "follow" else Path(tmp) / f"{name}.json"
             target = sp.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()\n" + script],
-                              stdin=sp.PIPE)
-            observer = None
-            try:
+                              stdin=sp.PIPE, start_new_session=True)
+            with ExitStack() as cleanup:
+                cleanup.callback(stop_target, target)
                 with log.open("w") as err, output.open("w") as out:
                     observer = sp.Popen(command(*args, target.pid), stdout=out, stderr=err)
+                    cleanup.callback(stop_observer, observer)
                     wait_ready(observer, log)
                     target.stdin.write(b"\n")
                     target.stdin.flush()
@@ -191,36 +289,42 @@ def live_tests(folder):
                     assert observer.wait(timeout=6) == 0, log.read_text()
                     assert target.wait(timeout=4) == 0
                 rows = validate(output)
-                if name in ("basic", "threads"):
+                if script == WORKER_EXEC:
+                    # The pre-attach stdin read and the child's clone return have
+                    # no observed entry on their respective threads.
+                    assert sum(r["unmatched_exits"] for r in rows) <= 2, name
+                    if name == "exec_full":
+                        assert sum(r["syscall_counts"].get("execve", 0) for r in rows) == 1
+                    else:
+                        assert all(set(r) == BASIC for r in rows)
+                elif name == "threads_full":
+                    kinds = Counter(json.loads(line).get("event") for line in output.read_text().splitlines())
+                    assert kinds["thread_start"] == 3 and kinds["thread_exit"] == 4, kinds
+                elif name in ("basic", "threads_basic"):
                     assert all(set(r) == BASIC for r in rows)
                     assert len(rows) == len(output.read_text().splitlines())
                 elif name == "follow":
                     assert len({r["pid"] for r in rows}) == 2
                     assert sum(e["count"] for r in rows for e in r["wake_edges"]) >= 2
-                    assert any(v["type"] == "pipe" for r in rows for v in r["io_by_resource"])
+                    assert all(sum(e["count"] for e in r["wake_edges"]) == r["cross_process_wakeups"] for r in rows)
+                    assert pipe_reads(rows) == 50
                     assert all(len(r["slowest_calls"]) <= 3 for r in rows)
                     assert all(r["off_cpu_time_ms"] <= r["interval_s"] * 1000 + 5 for r in rows)
                 elif name == "io_reuse":
                     # After the child exits, the parent's per-resource I/O must not be double-counted.
-                    parent_rows = [r for r in rows if r["pid"] == target.pid]
-                    pipe_reads = sum(v["read_bytes"] for r in parent_rows
-                                     for v in r["io_by_resource"] if v["type"] == "pipe")
-                    assert pipe_reads == 24, f"expected 24 pipe bytes, got {pipe_reads}"
+                    n = pipe_reads([r for r in rows if r["pid"] == target.pid])
+                    assert n == 24, f"expected 24 pipe bytes, got {n}"
+                elif name == "io_churn":
+                    # Evicted keys may lose unsampled reads but must never wrap or fill the map.
+                    assert 0 < pipe_reads(rows) <= 6000
                 else:
                     assert len(rows) == 1 and rows[0]["partial"] and rows[0]["interval_s"] < 2
                 print(name, "OK")
-            finally:
-                if observer and observer.poll() is None:
-                    send_observer_signal(observer, signal.SIGTERM)
-                    observer.wait(timeout=4)
-                if target and target.poll() is None:
-                    target.terminate()
-                    target.wait(timeout=4)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", type=Path, help="18 capturi cu pragul de 10 ms")
+    parser.add_argument("--matrix", type=Path, help="directory with the 18 captures (10 ms alert threshold)")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "results/bonus")
     parser.add_argument("files", nargs="*", type=Path)

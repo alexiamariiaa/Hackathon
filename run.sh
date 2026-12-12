@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: ./run.sh <workload> <ipc> [consumer|producer]
+# Usage: ./run.sh <workload> <ipc> [consumer|producer|both]
 # TIMEOUT limits runtime; 0 waits for both processes to finish.
 # OBSERVER_ARGS appends extra flags; RESULT_SUFFIX keeps previous captures intact.
 # CPU_PRODUCER and CPU_CONSUMER pin the processes to specific CPU cores.
@@ -8,15 +8,19 @@
 set -euo pipefail
 
 usage() {
-	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]" >&2
+	echo "Usage: $0 <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer|both]" >&2
 	exit 1
 }
 
-[ $# -ge 2 ] || usage
+(( $# >= 2 && $# <= 3 )) || usage
 workload=$1
 ipc=$2
 role=${3:-consumer}
 timeout_s=${TIMEOUT:-0}
+if ! [[ "$timeout_s" =~ ^[0-9]+$ ]]; then
+	echo "TIMEOUT must be a nonnegative integer" >&2
+	exit 1
+fi
 
 case $workload in
 market-data) prefix=md ;;
@@ -33,7 +37,7 @@ net) dir=net-sock ;;
 esac
 
 case $role in
-consumer | producer) ;;
+consumer | producer | both) ;;
 *) usage ;;
 esac
 
@@ -52,67 +56,81 @@ mkdir -p "$root/results"
 
 pids=()
 observer_pid=
-cleanup() {
+stop_workload() {
 	if [ ${#pids[@]} -gt 0 ]; then
 		kill "${pids[@]}" 2>/dev/null || true
 		# A stopped process must be resumed with SIGCONT so it can handle SIGTERM.
 		kill -CONT "${pids[@]}" 2>/dev/null || true
+		wait "${pids[@]}" 2>/dev/null || true
+		pids=()
 	fi
+}
+cleanup() {
+	stop_workload
 	# The observer runs under sudo (root), so it must also be stopped via sudo.
 	if [ -n "${observer_pid:-}" ]; then
 		$sudo kill "$observer_pid" 2>/dev/null || true
 	fi
 	wait 2>/dev/null || true
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
-# Use a helper function instead of command substitution to avoid word-splitting and globbing.
+# Always run in the background. Replace the function's shell so $! is the workload PID.
 run_pinned() {
 	local cpu=$1
 	shift
 	if [ -n "$cpu" ]; then
-		taskset -c "$cpu" "$@"
+		exec taskset -c "$cpu" "$@"
 	else
-		"$@"
+		exec "$@"
 	fi
 }
 
 # The target pauses itself and execs the workload once the eBPF probes are attached.
 start_stopped() {
+	# Expand $$ and $0 only in the child shell.
+	# shellcheck disable=SC2016
 	run_pinned "${2:-}" bash -c 'kill -STOP $$; exec "$0"' "$1" >/dev/null &
 }
 
 # Resume the target only after the observer confirms its probes are active.
 observe_and_resume() {
-	local target=$1 i
+	local target i
 
 	# Wait until the wrapper process actually enters stopped (T) state.
-	for i in $(seq 100); do
-		[ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" = T ] && break
-		sleep 0.01
+	for target in "$@"; do
+		for ((i = 0; i < 100; i++)); do
+			[ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" = T ] && break
+			sleep 0.01
+		done
+		if [ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" != T ]; then
+			echo "PID $target did not stop" >&2
+			exit 1
+		fi
 	done
-
-	if [ "$(ps -o stat= -p "$target" 2>/dev/null | cut -c1)" != T ]; then
-		echo "Procesul nu a intrat în starea oprită" >&2
-		exit 1
-	fi
 	: >"$log"
 	# -s keeps the new binary paused after exec() until the uprobe is attached.
 	local -a extra=()
 	read -r -a extra <<<"${OBSERVER_ARGS:-}"
-	$sudo "$bin/observer/observer" -s "${extra[@]}" "$target" \
+	$sudo "$bin/observer/observer" -s "${extra[@]}" "$@" \
 		>"$out" 2>"$log" &
 	observer_pid=$!
-	for i in $(seq 500); do
+	for ((i = 0; i < 500; i++)); do
 		grep -q "^Watching PID " "$log" && break
 		kill -0 "$observer_pid" 2>/dev/null || break
 		sleep 0.02
 	done
 	if ! grep -q "^Watching PID " "$log"; then
-		echo "Observerul nu a pornit. Vezi $log" >&2
+		echo "Observer did not start. See $log" >&2
 		exit 1
 	fi
-	kill -CONT "$target"
+	kill -CONT "$1"
+	if [ "$#" -eq 2 ]; then
+		sleep 0.5
+		kill -CONT "$2"
+	fi
 }
 
 # Input files are opened relative to the variant directory.
@@ -124,7 +142,15 @@ consumer_bin=$bin/$workload/$prefix-$ipc-consumer
 cpu_p=${CPU_PRODUCER:-}
 cpu_c=${CPU_CONSUMER:-}
 
-if [ "$role" = producer ]; then
+if [ "$role" = both ]; then
+	start_stopped "$producer_bin" "$cpu_p"
+	producer=$!
+	pids+=("$producer")
+	start_stopped "$consumer_bin" "$cpu_c"
+	consumer=$!
+	pids+=("$consumer")
+	observe_and_resume "$producer" "$consumer"
+elif [ "$role" = producer ]; then
 	start_stopped "$producer_bin" "$cpu_p"
 	producer=$!
 	pids+=("$producer")
@@ -144,30 +170,37 @@ else
 	observe_and_resume "$consumer"
 fi
 
-timed_out=0
+status=0
 start=$SECONDS
-while kill -0 "$consumer" 2>/dev/null || kill -0 "$producer" 2>/dev/null; do
+while [ ${#pids[@]} -gt 0 ]; do
+	# Detect either peer failing while the other is still blocked in IPC.
+	for i in "${!pids[@]}"; do
+		pid=${pids[i]}
+		kill -0 "$pid" 2>/dev/null && continue
+		unset 'pids[i]'
+		if ! wait "$pid"; then
+			echo "Workload process $pid failed" >&2
+			status=1
+			break
+		fi
+	done
+	if [ "$status" -ne 0 ] || [ ${#pids[@]} -eq 0 ]; then
+		break
+	fi
 	if [ "$timeout_s" -gt 0 ] && [ $((SECONDS - start)) -ge "$timeout_s" ]; then
 		echo "Timeout after ${timeout_s}s, stopping the workload" >&2
-		kill "$consumer" "$producer" 2>/dev/null || true
-		timed_out=1
+		status=124
 		break
 	fi
 	sleep 0.2
 done
-# Always wait for the observer to flush its final sample before checking workload exit codes.
-prod_rc=0
-cons_rc=0
-if [ "$timed_out" = 0 ]; then
-	wait "$producer" || prod_rc=$?
-	wait "$consumer" || cons_rc=$?
-fi
-wait "$observer_pid"
+# Stop any remaining peer and let the observer flush its final sample.
+stop_workload
+wait "$observer_pid" || status=1
 observer_pid=
-if [ "$timed_out" = 0 ] && { [ "$prod_rc" -ne 0 ] || [ "$cons_rc" -ne 0 ]; }; then
-	echo "Workload-ul a ieșit cu eroare (producer=$prod_rc, consumer=$cons_rc)" >&2
-	exit 1
-fi
 test -s "$out"
 
 echo "Observer output: $out ($(wc -l <"$out") records)"
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
