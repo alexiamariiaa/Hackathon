@@ -131,23 +131,20 @@ In `cpu-intensive/shm`, the mutex lacks `PTHREAD_PROCESS_SHARED`, deadlocking th
 
 ## 6. Bonus Extensions
 
+The main part when we thought of bonus extensions was looking through the suggested ones in the README.md and either implementing those or thinking about similar ones that we thought would make sense. We verified the functionality of our thoughts with LLMs (if they are feasible to be implemented without losing too much performance)
+
 | # | Extension | Activation | Detailed Explanation |
 |:-:|---|---|---|
 | **1** | **Percentiles (p50–p99.9)** | default | Stores syscall latencies in a 40-bucket power-of-2 log histogram inside per-CPU maps.<br>Computes tail percentiles in userspace with O(1) memory and exposes bucket bounds via `p99_range_us`. |
 | **2** | **Per-Syscall Stats & Top-8 Slowest** | default | Aggregates counts, errors, and total time per `{pid, syscall_nr}` and keeps per-CPU top-8 slowest call records.<br>Immediately pinpoints which exact syscalls (e.g., `fsync`, `futex`, `sendto`) dominate latency. |
 | **3** | **Scheduler Accounting** | default | Hooks `sched_switch`, `sched_wakeup`, and `sched_migrate_task` to split thread time into on-CPU, blocked, and runq wait.<br>Also counts voluntary/involuntary switches and CPU migrations to expose contention and spin loops. |
 | **4** | **Page Faults & RSS** | default | Traces `handle_mm_fault` (deduplicating retried faults) and `rss_stat` tracepoints per process.<br>Distinguishes memory allocation pressure and minor/major faults from I/O or CPU bottlenecks. |
-| **5** | **File / Socket / Pipe I/O** | default | Inspects the target file descriptor and inode type (`S_IFREG`, `S_IFSOCK`, `S_IFIFO`) on read/write syscall entry.<br>Separates bytes transferred over network/IPC sockets from local disk file writes. |
-| **6** | **End-to-End Message Latency** | default | Attaches a `uprobe` and `uretprobe` to `map_set` to read the packet's send timestamp directly from memory.<br>Breaks latency into transport queue time, `recv → map_set`, `map_set` duration, and `map_set → fsync` without modifying workloads. |
-| **7** | **Stale Price Detection** | default (`--stale-us`) | Counts market updates whose end-to-end age at `map_set` exceeds `--stale-us` (default 1 ms).<br>Flags periods where queued prices arrive too late to be actionable in a trading pipeline. |
-| **8** | **Stuck Syscall Detection** | default (`--stuck-ms`) | Scans in-flight thread entries every interval in `scan_open_calls()` for calls open longer than `--stuck-ms` (default 5 s).<br>Catches live deadlocks (such as the `cpu-intensive/shm` `futex` hang) before the syscall ever returns. |
-| **9** | **Automated Diagnosis** | default | Applies heuristic rules over final run totals (CPU, blocked, runq, top syscall, I/O shares) at exit.<br>Emits a concise `diagnosis` event classifying the primary bottleneck (`cpu`, `io`, `input`, `contention`). |
-| **10** | **Root-Cause Slow-Call Alerts** | `-a US`, `--adaptive N` | Snapshots each thread's `blocked`, `runq`, and `on_cpu` counters on entry and diffs them on exit.<br>Explains *why* a call was slow (blocked vs. CPU contention) using either a static threshold or `N×` adaptive baseline. |
-| **11** | **Per-Symbol Latency** | `--symbols` | Reads the ticker string passed to `map_set` and aggregates message count and latency in a `{pid, symbol}` BPF map.<br>Detects skewed workloads or ticker-specific starvation across symbols (e.g., AAPL, TSLA, GOOGL). |
-| **12** | **Multi-PID, `-f` & Wakeup Graph** | multi-PID, `-f` | Tracks multiple PIDs simultaneously, auto-enrolls children via `sched_process_fork`, and records cross-PID `sched_wakeup` edges.<br>Reveals producer↔consumer handoff latencies and CPU migrations across collaborating processes. |
-| **13** | **Block-Layer Disk Latency** | `--block` | Hooks `block_rq_issue` and `block_rq_complete` to measure physical storage request counts, sectors, and latencies.<br>Correlates `fsync` spikes in userspace with underlying block-device saturation. |
-| **14** | **Per-Probe Runtime Cost** | `--probe-cost` | Enables kernel `BPF_STATS_RUN_TIME` via `bpf_enable_stats()` and samples `run_cnt` and `run_time_ns` per attached program.<br>Quantifies exact kernel CPU time spent inside each eBPF hook so observer overhead stays transparent. |
-| **15** | **Perfetto Timeline Export** | `--trace FILE` | Streams scheduler and syscall state transitions into non-overlapping Chrome Trace JSON slices.<br>Opens directly in [ui.perfetto.dev](https://ui.perfetto.dev) for millisecond-level interactive visual inspection. |
+| **5** | **End-to-End Message Latency** | default | Attaches a `uprobe` and `uretprobe` to `map_set` to read the packet's send timestamp directly from memory.<br>Breaks latency into transport queue time, `recv → map_set`, `map_set` duration, and `map_set → fsync` without modifying workloads. |
+| **6** | **Stuck Syscall Detection** | default (`--stuck-ms`) | Scans in-flight thread entries every interval in `scan_open_calls()` for calls open longer than `--stuck-ms` (default 5 s).<br>Catches live deadlocks (such as the `cpu-intensive/shm` `futex` hang) before the syscall ever returns. |
+| **7** | **Root-Cause Slow-Call Alerts** | `-a US`, `--adaptive N` | Snapshots each thread's `blocked`, `runq`, and `on_cpu` counters on entry and diffs them on exit.<br>Explains *why* a call was slow (blocked vs. CPU contention) using either a static threshold or `N×` adaptive baseline. |
+| **8** | **Multi-PID, `-f` & Wakeup Graph** | multi-PID, `-f` | Tracks multiple PIDs simultaneously, auto-enrolls children via `sched_process_fork`, and records cross-PID `sched_wakeup` edges.<br>Reveals producer↔consumer handoff latencies and CPU migrations across collaborating processes. |
+| **9** | **Per-Probe Runtime Cost** | `--probe-cost` | Enables kernel `BPF_STATS_RUN_TIME` via `bpf_enable_stats()` and samples `run_cnt` and `run_time_ns` per attached program.<br>Quantifies exact kernel CPU time spent inside each eBPF hook so observer overhead stays transparent. |
+| **10** | **Perfetto Timeline Export** | `--trace FILE` | Streams scheduler and syscall state transitions into non-overlapping Chrome Trace JSON slices.<br>Opens directly in [ui.perfetto.dev](https://ui.perfetto.dev) for millisecond-level interactive visual inspection. |
 
 <details>
 <summary><b>All CLI options</b></summary>
@@ -205,24 +202,18 @@ Comparing thread counters across entry and exit separates I/O waits from CPU con
 
 Two CPU hogs on the same core increase runq wait ~200× (85 ms → 16.6 s) and p99 latency from 16 ms to ~1 s. Data: [`artifacts/initial/experiments`](artifacts/initial/experiments).
 
-### 6.4 Automated Insights
+### 6.4 Stuck Syscalls and Perfetto Export
 
-| Event | Real Example (12-CPU host) |
-|---|---|
-| `diagnosis` | UNIX producer: `input` (100% in `accept`); `cpu-intensive` consumer: `cpu` (100% on-CPU) |
-| `symbol_latency` | Slowest: TSLA 275.8 µs, GOOGL 275.3 µs (balanced across tickers) |
-| `stuck_syscall` | Synthetic 1.2 s blocked `read`: fires once upon crossing 0.4 s (catches live deadlocks) |
+- **`stuck_syscall`:** tested with a synthetic 1.2 s blocked `read` (`--stuck-ms 400`); fires once upon crossing 0.4 s, catching live deadlocks (such as Section 5.2's `futex` hang) before the syscall ever returns ([insight-examples.json](artifacts/bonus/insight-examples.json)).
+- **Perfetto trace (`--trace`):** exports non-overlapping thread/syscall slices ready to inspect interactively at [ui.perfetto.dev](https://ui.perfetto.dev) ([market-data-unix-consumer-trace.json](artifacts/bonus/market-data-unix-consumer-trace.json)).
 
-Examples: [insight-examples.json](artifacts/bonus/insight-examples.json) · [Perfetto trace](artifacts/bonus/market-data-unix-consumer-trace.json).
-
-### 6.5 Timelines, Wakeup Graphs, and I/O
+### 6.5 Timelines and Wakeup Graphs
 
 ![TCP consumer timeline](artifacts/verified/io-intensive-net-consumer-51173-timeline.svg)
 
 ![Wakeup graph](artifacts/bonus/wakes-graph.svg)
 
-More wakeup graphs: [`market-data-unix-both-graph.svg`](artifacts/bonus/market-data-unix-both-graph.svg) · [`io-intensive-unix-both-graph.svg`](artifacts/bonus/io-intensive-unix-both-graph.svg).
-In `io-intensive` TCP consumer: **270,000 B** socket recv (`10,000 × 27 B`), **50,456** system-wide block completions, slowest initial `fsync` **9.75 ms**.
+More wakeup graphs: [`market-data-unix-both-graph.svg`](artifacts/bonus/market-data-unix-both-graph.svg) · [`io-intensive-unix-both-graph.svg`](artifacts/bonus/io-intensive-unix-both-graph.svg). Slowest initial `fsync` in `io-intensive` TCP consumer: **9.75 ms**.
 
 ### 6.6 Observer Overhead
 
@@ -300,16 +291,16 @@ All scripts compile via Bazel and write to `results/` ([`artifacts/`](artifacts/
 | `python3 -B scripts/report_charts.py` | Regenerate report SVG charts into `results/charts` |
 
 ```bash
-OBSERVER_ARGS="--symbols --trace results/io.trace" RESULT_SUFFIX=-demo TIMEOUT=60 ./run.sh io-intensive unix consumer
+OBSERVER_ARGS="--probe-cost --trace results/io.trace" RESULT_SUFFIX=-demo TIMEOUT=60 ./run.sh io-intensive unix consumer
 ```
 
 ## 10. Known Limitations
 
 | Area | Limitation |
 |---|---|
-| Submitted matrix | Captured before extensions 7–9, 11, 14–15 (shown separately in `artifacts/bonus/`) |
+| Submitted matrix | Captured before extensions 6, 9, and 10 (shown separately in `artifacts/bonus/`) |
 | Wakeup graph | Misses most cross-CPU wakeups on high-core hosts (1/~50 on 12 CPUs vs. 100% same-CPU) |
-| Percentiles & `diagnosis` | Bucket-estimated (`p99_range_us` gives bounds); heuristic diagnosis is noisy on ms-long runs |
+| Percentiles | Bucket-estimated from log2 histogram (`p99_range_us` reports exact bucket bounds) |
 | `stuck_syscall` & `rss_bytes` | Misses pre-attach syscalls; `rss_bytes` stays `null` until first `rss_stat` event |
 | Message latency | Depends on `PacketData` layout and `map_set` symbol |
-| `-s`, `--probe-cost`, `--trace`, `--block` | `SIGKILL` during `-s` needs manual `kill -CONT`; `--probe-cost` adds slight timing cost; `--trace` grows fast; `--block` is system-wide |
+| `-s`, `--probe-cost`, `--trace` | `SIGKILL` during `-s` needs manual `kill -CONT`; `--probe-cost` adds slight timing cost; `--trace` grows fast at high syscall rates |
