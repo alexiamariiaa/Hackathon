@@ -4,7 +4,7 @@ Attaches to target PIDs via eBPF (`libbpf`) and emits one JSON line per interval
 
 | Key Finding | Evidence |
 |---|---|
-| Sockets issue the most syscalls (every message crosses the kernel) | 10,042 (TCP) vs. 35 (SHM) in `cpu-intensive` |
+| Sockets usually issue the most syscalls (every message crosses the kernel) | 10,042 (TCP) vs. 35 (SHM) in `cpu-intensive` |
 | `io-intensive` is disk-bound, not CPU-bound | 97% of UNIX consumer time is in `fsync` |
 | TCP messages queue in kernel buffers, not inside the app | 33 s queued vs. ~0.1 ms from `recv` to `map_set` |
 | SHM can saturate CPU while looking idle in syscall counts | 71% CPU with only 35 syscalls over 14 s |
@@ -101,7 +101,7 @@ Sample `--basic` line (extended mode tracks the same counters per PID inside the
 
 ### 5.1 Which IPC mechanism generates the most syscalls, and why?
 
-**Sockets, led by TCP** — each message requires `sendto` and `recvfrom` in kernel space.
+**Sockets, led by TCP**, in `market-data` and `cpu-intensive`: each message requires `sendto` and `recvfrom` in kernel space. The exception is `io-intensive`, where SHM comes out slightly ahead because its `futex` synchronization replaces the socket calls.
 
 | Workload | Consumer SHM / UNIX / TCP | Why |
 |---|--:|---|
@@ -131,7 +131,7 @@ In `cpu-intensive/shm`, the mutex lacks `PTHREAD_PROCESS_SHARED`, deadlocking th
 
 ## 6. Bonus Extensions
 
-The main part when we thought of bonus extensions was looking through the suggested ones in the README.md and either implementing those or thinking about similar ones that we thought would make sense. We verified the functionality of our thoughts with LLMs (if they are feasible to be implemented without losing too much performance)
+We started from the bonus ideas suggested in `README.md`, implemented the ones that fit our observer, and added similar ones of our own. We used LLMs to check that each idea was feasible without slowing the observer down too much.
 
 | # | Extension | Activation | Detailed Explanation |
 |:-:|---|---|---|
@@ -160,6 +160,24 @@ The main part when we thought of bonus extensions was looking through the sugges
 
 </details>
 
+**Example output** for extensions 1–4: the first interval of [`io-intensive-unix-consumer.json`](artifacts/initial/io-intensive-unix-consumer.json), shortened to the relevant fields:
+
+```json
+{"timestamp":1797077230,
+ "pid":92885,
+ "syscall_latency_us":{"count":429,"p50":84.9,"p95":7988.4,"p99":13710.7,"p999":26357.0,"p99_range_us":[8388.608,16777.216]},
+ "top_syscalls":[{"name":"fsync","count":129,"errors":0,"total_us":909993.2,"avg_us":7054.21},{"name":"write","count":130,"errors":0,"total_us":19779.0,"avg_us":152.15}],
+ "slowest_calls":[{"syscall":"fsync","tid":92885,"duration_us":19880.298,"ret":0}],
+ "cpu_percent":21.4,
+ "off_cpu_blocked_ms":729.397,
+ "runnable_delay_ms":42.73,
+ "minor_page_faults":67,
+ "major_page_faults":0,
+ "rss_bytes":1937408}
+```
+
+Half of the calls finish within ~85 µs, but p99 is 13.7 ms. The per-syscall numbers show why: `fsync` alone takes 91% of the interval. Memory is not the problem: 67 minor faults at startup, no major ones, and 1.8 MiB of RSS.
+
 ### 6.1 End-to-End Message Latency
 
 The `uprobe` on `map_set` reads the packet's embedded send timestamp relative to `symbol` and auto-detects the layout:
@@ -185,7 +203,7 @@ sequenceDiagram
 | **End-to-end p50 / p99 (`io-intensive`)** | **0.81 / 1.62 s** | **1.11 / 2.14 s** | **32.4 / 68.0 s** |
 | **End-to-end p50 / p99 (`market-data`)** | **1.61 / 2.14 s** | **6.6 / 16.5 ms** | **7.4 / 16.6 ms** |
 
-App processing takes ~100 µs; queues grow because each `fsync` takes ~6 ms. (`market-data` SHM includes the script's 0.5 s startup pause.)
+App processing takes ~100 µs; queues grow because each `fsync` takes ~6 ms. (`market-data` SHM also includes the script's 0.5 s startup pause and the time needed to attach the observer, because the producer fills the buffer before the consumer starts.)
 
 ### 6.2 Alerts with Root-Cause Attribution
 
@@ -200,11 +218,11 @@ Comparing thread counters across entry and exit separates I/O waits from CPU con
 
 ![Effect of CPU sharing](artifacts/charts/placement.svg)
 
-Two CPU hogs on the same core increase runq wait ~200× (85 ms → 16.6 s) and p99 latency from 16 ms to ~1 s. Data: [`artifacts/initial/experiments`](artifacts/initial/experiments).
+Two CPU hogs on the same core increase runq wait ~370× (51 ms → 18.7 s) and p99 latency from 16.5 ms to ~1.07 s. Without hogs, sharing the core barely matters (87 ms, same p99). Data: [`artifacts/initial/experiments`](artifacts/initial/experiments).
 
 ### 6.4 Stuck Syscalls and Perfetto Export
 
-- **`stuck_syscall`:** tested with a synthetic 1.2 s blocked `read` (`--stuck-ms 400`); fires once upon crossing 0.4 s, catching live deadlocks (such as Section 5.2's `futex` hang) before the syscall ever returns ([insight-examples.json](artifacts/bonus/insight-examples.json)).
+- **`stuck_syscall`:** the regression test in [`check.py`](scripts/check.py) blocks a `read` for 1.2 s with `--stuck-ms 400` and expects exactly one alert, raised between 400 and 700 ms with `state: blocked`. This is how a deadlock like the `futex` hang in Section 5.2 becomes visible before the syscall returns.
 - **Perfetto trace (`--trace`):** exports non-overlapping thread/syscall slices ready to inspect interactively at [ui.perfetto.dev](https://ui.perfetto.dev) ([market-data-unix-consumer-trace.json](artifacts/bonus/market-data-unix-consumer-trace.json)).
 
 ### 6.5 Timelines and Wakeup Graphs
@@ -213,13 +231,15 @@ Two CPU hogs on the same core increase runq wait ~200× (85 ms → 16.6 s) and p
 
 ![Wakeup graph](artifacts/bonus/wakes-graph.svg)
 
+The graph shows a parent (PID 99039) and its child (PID 99048) exchanging 25 one-byte messages over two pipes. Each side wakes the other 24 times, as expected from a strict ping-pong. A woken process usually gets the CPU in under 0.1 ms; the p99 (0.2–0.9 ms) comes from rare slow wakeups.
+
 More wakeup graphs: [`market-data-unix-both-graph.svg`](artifacts/bonus/market-data-unix-both-graph.svg) · [`io-intensive-unix-both-graph.svg`](artifacts/bonus/io-intensive-unix-both-graph.svg). Slowest initial `fsync` in `io-intensive` TCP consumer: **9.75 ms**.
 
 ### 6.6 Observer Overhead
 
 | `dd` benchmark (VM) | Baseline (800k calls) | Full observer (800k calls) | `strace -c` (40k calls) |
 |---|--:|--:|--:|
-| Time per syscall | **481 ns** | **1,601 ns** | **975,925 ns** |
+| Time per syscall | **500 ns** | **2,182 ns** | **546,875 ns** |
 
 ![Per-extension cost](artifacts/charts/extensions_cost.svg)
 
@@ -237,7 +257,7 @@ Run-to-run jitter is ~30 ns (only `--trace` stands out); the 8 → 30 ms jump in
 | 40-bucket log2 histogram + ring buffer | Fixed memory for percentiles; stream only rare alerts/events |
 | `uprobe` on `map_set` | Measures real end-to-end latency without editing workloads |
 
-**Bugs caught and fixed** (validated with deterministic microbenchmarks in `observer/cost_load.c`):
+**Bugs caught and fixed** (found with small programs whose correct result is known in advance; `scripts/check.py` keeps the regression tests):
 
 | Bug | Before → After | Fix |
 |---|---|---|
@@ -258,11 +278,11 @@ A final audit also fixed edge cases in adaptive zero-baseline alerts, `on_sys_en
 > We used a couple of LLM assistants for help across the project:
 > - **Claude Opus 5.5**
 > - **Gemini Neon**
-> - **GPT 6.3 Astra**
+> - **GPT 6.3 Astra** (through Codex)
 
-We mainly used the assistants at first for understanding what ebpf is about (how it works behind the scenes and why it is used). With the knowledge that we have gained throughout the OS course, we knew exactly how to manipulate the AI so that it gives us the most efficient code that would also implement the wanted answer, while keeping his logic clear. Also, thanks to our creativity and also our deep understanding of the IPC, we were able to detect wether or not the result produced by the LLMs was the one that we wanted.
+We mainly used the assistants at first for understanding what ebpf is about (how it works behind the scenes and why it is used). With the knowledge that we have gained throughout the OS course, we knew exactly how to manipulate the AI so that it gives us the most efficient code that would also implement the wanted answer, while keeping its logic clear. Also, thanks to our creativity and also our deep understanding of the IPC, we were able to detect whether or not the result produced by the LLMs was the one that we wanted.
 
-At first, we used Opus to solve the basic TO-DOs and then, for the implementation of the bonus part and buf-findings we combined Codex and Gemini. It was also a process of just recycling code and looking for improvement from each AI, instead of just focusing on one model. We used mainly Gemini to help us understand the context and what we should focus on, and then it also helped us reach our target by just simply making basic analogies from real-life to emulate the given problem. At last, for debugging we used Claude and Codex.
+At first, we used Opus to solve the basic TO-DOs and then, for the implementation of the bonus part and bug-finding we combined Codex, Gemini and Claude (Claude wrote the stuck syscall detection, the probe cost, the Perfetto export and the `--adaptive` alerts). It was also a process of just recycling code and looking for improvement from each AI, instead of just focusing on one model. We used mainly Gemini to help us understand the context and what we should focus on, and then it also helped us reach our target by just simply making basic analogies from real-life to emulate the given problem. At last, for debugging we used Claude and Codex.
 
 > [!TIP]
 > **Train of thought when prompting.** Instead of asking for a monolithic solution up front, we broke the work into small, verifiable loops:
@@ -274,7 +294,7 @@ At first, we used Opus to solve the basic TO-DOs and then, for the implementatio
 |---|---|
 | Predicted `--trace` would drop ring-buffer events during `dd` | Zero dropped events measured in practice |
 | Claimed two fields in `tstate` were unused | Only true for an older revision of the file |
-| Auto-generated `diagnosis` wording | Ambiguous on very short workloads lasting a few milliseconds |
+| Wrote an automatic bottleneck summary (`diagnosis`, an extra we left out of this report) | Ambiguous on very short workloads lasting a few milliseconds |
 | Pushed extensions into the repo before running `sudo` live tests | Tests eventually passed, but live verification should always come first |
 
 ## 9. Building and Running
@@ -298,7 +318,7 @@ OBSERVER_ARGS="--probe-cost --trace results/io.trace" RESULT_SUFFIX=-demo TIMEOU
 
 | Area | Limitation |
 |---|---|
-| Submitted matrix | Captured before extensions 6, 9, and 10 (shown separately in `artifacts/bonus/`) |
+| Submitted matrix | `artifacts/verified` was captured before extensions 6, 9, and 10. Examples for 9 and 10 are in `artifacts/bonus/`; 6 is covered by the regression test only |
 | Wakeup graph | Misses most cross-CPU wakeups on high-core hosts (1/~50 on 12 CPUs vs. 100% same-CPU) |
 | Percentiles | Bucket-estimated from log2 histogram (`p99_range_us` reports exact bucket bounds) |
 | `stuck_syscall` & `rss_bytes` | Misses pre-attach syscalls; `rss_bytes` stays `null` until first `rss_stat` event |
