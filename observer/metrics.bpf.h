@@ -1,6 +1,14 @@
 /* Extensions included after the common helper functions of observer.bpf.c. */
-const volatile bool basic_only, collect_details, collect_slowest;
-__u64 epoch, dropped, map_failures, stop_failures;
+const volatile bool basic_only, collect_details, collect_slowest, collect_snapshots;
+__u64 epoch, dropped, map_failures, stop_failures, trace_dropped;
+
+/* Extensions enabled only on request. They are constant at load time, so the
+ * verifier removes the disabled branches. */
+const volatile bool track_symbols, tracing;
+/* Alert when a call takes this many times longer than usual. Zero disables it. */
+const volatile __u32 adaptive_ratio;
+/* Age from which a price counts as stale. Zero disables it. */
+const volatile __u64 stale_ns;
 
 #define HASH_MAP(name, key_t, value_t, limit, type_id) \
 struct {                                              \
@@ -16,6 +24,12 @@ HASH_MAP(resources, struct resource_key, struct io_total, MAX_RESOURCES, BPF_MAP
 /* An aborted request may never complete. Reclaim cold keys under pressure. */
 HASH_MAP(inflight, __u64, struct disk_start, 16384, BPF_MAP_TYPE_LRU_HASH);
 HASH_MAP(disks, struct disk_key, struct disk_total, 128, BPF_MAP_TYPE_HASH);
+HASH_MAP(symbols, struct symbol_key, struct symbol_val, MAX_SYMBOLS, BPF_MAP_TYPE_HASH);
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, TRACE_BUFFER);
+} trace_events SEC(".maps");
 
 static const struct slow_pair empty_pair;
 static const struct disk_total empty_disk;
@@ -23,6 +37,71 @@ static const struct disk_total empty_disk;
 static __always_inline void count_failure(void)
 {
 	__sync_fetch_and_add(&map_failures, 1);
+}
+
+/* Send a finished slice [from, to). Wake the reader only when a quarter of the
+ * buffer is full, otherwise the observer would run after every event. */
+static __always_inline void trace(__u32 type, __u32 tgid, __u32 tid, __u32 nr,
+				  __u64 from, __u64 to, __s64 ret, const char *name)
+{
+	struct trace_rec *r;
+
+	if (!tracing || !from || to < from)
+		return;
+	r = bpf_ringbuf_reserve(&trace_events, sizeof(*r), 0);
+	if (!r) {
+		__sync_fetch_and_add(&trace_dropped, 1);
+		return;
+	}
+	r->type = type;
+	r->tgid = tgid;
+	r->tid = tid;
+	r->nr = nr;
+	r->ts = from;
+	r->dur = to - from;
+	r->ret = ret;
+	if (name)
+		__builtin_memcpy(r->name, name, SYMBOL_LEN);
+	else
+		__builtin_memset(r->name, 0, SYMBOL_LEN);
+	bpf_ringbuf_submit(r, bpf_ringbuf_query(&trace_events, BPF_RB_AVAIL_DATA) >= TRACE_BUFFER / 4 ?
+			      BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
+}
+
+/* Latency of each market symbol. Count and sum are atomic; the maximum may miss
+ * a simultaneous update from another thread. */
+static __always_inline void record_symbol(const struct symbol_key *key, __u64 age)
+{
+	struct symbol_val *v = bpf_map_lookup_elem(&symbols, key);
+
+	if (!v) {
+		struct symbol_val zero = {};
+
+		bpf_map_update_elem(&symbols, key, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&symbols, key);
+		if (!v) {
+			count_failure();
+			return;
+		}
+	}
+	__sync_fetch_and_add(&v->count, 1);
+	__sync_fetch_and_add(&v->total_ns, age);
+	if (stale_ns && age > stale_ns)
+		__sync_fetch_and_add(&v->stale, 1);
+	if (age > v->max_ns)
+		v->max_ns = age;
+}
+
+/* Compare with the usual duration before this call, then update it.
+ * Returns the usual duration if the call is unusually slow, otherwise zero. */
+static __always_inline __u64 check_unusual(struct sc_val *v, __u64 duration)
+{
+	__u64 usual = v->usual_ns;
+	bool slow = v->count >= ADAPT_MIN_CALLS && duration >= ADAPT_MIN_NS &&
+		    duration > usual * adaptive_ratio;
+
+	v->usual_ns = v->count ? usual - usual / 16 + duration / 16 : duration;
+	return slow ? usual : 0;
 }
 
 /* Two alternating lists per CPU let user space read the finished interval

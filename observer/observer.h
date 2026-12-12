@@ -82,6 +82,7 @@ struct ext_stats {
 	/* End-to-end market message latency measured via uprobe/uretprobe. */
 	__u64 msgs;
 	__u64 msgs_invalid;
+	__u64 msgs_stale;	/* Prices applied after the --stale-us threshold. */
 	__u64 recv_to_map[LOG2_BUCKETS];
 	__u64 map_time[LOG2_BUCKETS];
 	__u64 after_map[LOG2_BUCKETS];
@@ -100,6 +101,41 @@ struct sc_val {
 	__u64 count;
 	__u64 errors;
 	__u64 total_ns;
+	__u64 usual_ns;	/* Moving average where the new call weighs 1/16. */
+};
+
+/* The adaptive threshold needs some history and ignores negligible durations. */
+#define ADAPT_MIN_CALLS 32
+#define ADAPT_MIN_NS 50000ULL
+
+/* Latency per market symbol: at most 6 characters and a terminator. */
+#define SYMBOL_LEN 8
+#define MAX_SYMBOLS 4096
+struct symbol_key {
+	__u32 tgid;
+	char name[SYMBOL_LEN];
+};
+
+struct symbol_val {
+	__u64 count, total_ns, max_ns, stale;
+};
+
+/* Slices for the interactive timeline (--trace). */
+enum segment_type {
+	TR_CPU = 1,
+	TR_BLOCKED = 2,
+	TR_RUNNABLE = 3,
+	TR_SYSCALL = 4,
+	TR_MESSAGE = 5,
+};
+
+#define TRACE_BUFFER (4 * 1024 * 1024)
+struct trace_rec {
+	__u32 type, tgid, tid;
+	__u32 nr; /* Syscall number or CPU, depending on the type. */
+	__u64 ts, dur;
+	__s64 ret;
+	char name[SYMBOL_LEN];
 };
 
 /* Keep the top slowest calls per CPU, then merge across CPUs in user space. */
@@ -227,6 +263,9 @@ struct event {
 	__u32 voluntary;
 	__u32 parent_tgid;
 	__u32 stopped; /* Non-zero if the exec probe actually sent SIGSTOP. */
+	__u32 adaptive; /* Raised by the adaptive threshold, not the fixed one. */
+	__u32 pad;
+	__u64 usual_ns;
 	char comm[COMM_LEN];
 	char culprit[COMM_LEN];
 };

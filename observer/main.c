@@ -23,6 +23,10 @@
 
 #define SAMPLE_INTERVAL_SEC 1
 #define DEFAULT_TOP_N 5
+/* An open call this old is reported as stuck. */
+#define DEFAULT_STUCK_MS 5000
+/* Prices applied later than this are counted as stale. */
+#define DEFAULT_STALE_US 1000
 #define MAX_INTERVAL_SEC 86400.0
 #define MAX_DURATION_SEC 1e9
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -108,7 +112,8 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 enum profile { CORE, SCHED, MEMORY, APP, FULL };
 
 /* Long-only options use values outside the range of short option characters. */
-enum { OPT_BLOCK = 1000, OPT_PROFILE };
+enum { OPT_BLOCK = 1000, OPT_PROFILE, OPT_STUCK_MS, OPT_STALE_US, OPT_ADAPTIVE,
+       OPT_SYMBOLS, OPT_PROBE_COST, OPT_TRACE };
 
 struct options {
 	enum profile level;
@@ -125,6 +130,12 @@ struct options {
 	bool no_uprobe;
 	bool stop_on_exec;
 	int top_n;
+	__u64 stuck_ms;		/* Zero disables it. */
+	__u64 stale_us;		/* Zero disables it. */
+	__u32 adaptive;		/* Times slower than usual. Zero disables it. */
+	bool symbols;
+	bool probe_cost;
+	const char *trace_path;
 };
 
 static struct options opt = {
@@ -132,6 +143,8 @@ static struct options opt = {
 	.interval = SAMPLE_INTERVAL_SEC,
 	.verbosity = 1,
 	.top_n = DEFAULT_TOP_N,
+	.stuck_ms = DEFAULT_STUCK_MS,
+	.stale_us = DEFAULT_STALE_US,
 };
 
 static FILE *out;
@@ -173,12 +186,24 @@ struct target {
 	__u64 release_until;
 	struct ext_stats prev, snapshot;
 	struct sc_val prev_sc[MAX_SYSCALL_NR];
+	__u64 open_ns;	/* Oldest unfinished call at the last sample. */
+	__u32 open_nr;
 	struct bpf_link *uprobe, *retprobe;
 };
 
 static struct target targets[MAX_TARGETS];
 static int ntargets;
 static bool single_mode; /* Single PID without child tracking (-f). */
+
+static struct target *find_target(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < ntargets; i++)
+		if (targets[i].pid == pid)
+			return &targets[i];
+	return NULL;
+}
 
 static struct observer_bpf *skel;
 static int ncpus;
@@ -187,6 +212,7 @@ static struct syscall_stats *stats_percpu;
 static __u64 read_errors;
 static __u32 *thread_keys;
 static struct tstate *thread_vals;
+static __u32 nthreads; /* Valid entries in the last `threads` snapshot. */
 static struct syscall_stats stats_prev;
 
 /* Monotonic clock never jumps when wall-clock time is adjusted. */
@@ -263,7 +289,7 @@ static int read_ext(pid_t pid, struct ext_stats *total)
 /* Read the entire kernel `threads` map ONCE per tick (not once per PID).
  * Loop over bpf_map_lookup_batch() because the kernel may return partial chunks
  * until ENOENT signals the end of the hash map. */
-static __u32 load_threads(void)
+static void load_threads(void)
 {
 	__u32 cap = bpf_map__max_entries(skel->maps.threads);
 	__u32 total = 0, token = 0, *in_batch = NULL;
@@ -294,13 +320,12 @@ static __u32 load_threads(void)
 		read_errors++;
 		break;
 	}
-	return total;
+	nthreads = total;
 }
 
 /* Add the still-open slice of each thread's current state (on-CPU, runnable, or blocked),
  * so e.g. a thread spinning continuously on CPU without context switching is still accounted. */
-static void add_pending(pid_t pid, __u64 now, struct ext_stats *total,
-			__u32 nthreads)
+static void add_pending(pid_t pid, __u64 now, struct ext_stats *total)
 {
 	__u32 i;
 
@@ -511,6 +536,8 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	fprintf(out, "]");
 }
 
+#include "insight.h"
+
 struct live_row {
 	pid_t pid;
 	double cpu_pct;
@@ -525,8 +552,7 @@ static int nlive;
 static char live_alerts[5][256];
 static int nalerts;
 
-static void sample_target(struct target *t, double wall_s, __u64 now,
-			  __u32 nthreads)
+static void sample_target(struct target *t, double wall_s, __u64 now)
 {
 	struct syscall_stats base, cur;
 	struct ext_stats e = t->snapshot, d;
@@ -536,7 +562,7 @@ static void sample_target(struct target *t, double wall_s, __u64 now,
 
 	if (!opt.basic) {
 		if (!t->done)
-			add_pending(t->pid, now, &e, nthreads);
+			add_pending(t->pid, now, &e);
 		/* Maps are read sequentially; prevent a context switch between reads from causing a negative delta. */
 		if (e.cpu_ns < t->prev.cpu_ns)
 			e.cpu_ns = t->prev.cpu_ns;
@@ -622,10 +648,13 @@ static void sample_target(struct target *t, double wall_s, __u64 now,
 		print_pcts("page_fault_latency_us", d.fault_log2);
 		print_rss(t->pid);
 		fprintf(out, ",\"messages\":%llu,\"messages_per_sec\":%.1f"
-			     ",\"messages_invalid\":%llu",
+			     ",\"messages_invalid\":%llu,\"messages_stale\":%llu"
+			     ",\"stale_threshold_us\":%llu",
 			(unsigned long long)d.msgs,
 			wall_s > 0 ? d.msgs / wall_s : 0,
-			(unsigned long long)d.msgs_invalid);
+			(unsigned long long)d.msgs_invalid,
+			(unsigned long long)d.msgs_stale,
+			(unsigned long long)opt.stale_us);
 		print_pcts("e2e_latency_us", d.e2e_log2);
 		print_hist_us("e2e_latency_histogram_us", d.e2e_log2);
 	}
@@ -804,16 +833,6 @@ static void remove_done_targets(void)
 		kept++;
 	}
 	ntargets = kept;
-}
-
-static struct target *find_target(pid_t pid)
-{
-	int i;
-
-	for (i = 0; i < ntargets; i++)
-		if (targets[i].pid == pid)
-			return &targets[i];
-	return NULL;
 }
 
 static void warn_unfollowed(void)
@@ -1012,6 +1031,7 @@ static int on_event(void *ctx, void *data, size_t size)
 			     ",\"runnable_us\":%.1f,\"on_cpu_us\":%.1f"
 			     ",\"preemptions\":%u,\"voluntary_switches\":%u"
 			     ",\"migrations\":%u,\"page_faults\":%u"
+			     ",\"trigger\":\"%s\",\"usual_us\":%.1f"
 			     ",\"verdict\":\"%s\"}\n",
 			(long long)time(NULL), e->tgid, e->tid, comm,
 			sc_name(e->sc_nr, nb, sizeof(nb)), (long long)e->ret,
@@ -1020,7 +1040,7 @@ static int on_event(void *ctx, void *data, size_t size)
 				(e->dur_ns - e->blocked_ns - e->runq_ns) / 1e3 :
 				0.0,
 			e->preemptions, e->voluntary, e->migrations, e->faults,
-			vb);
+			e->adaptive ? "adaptive" : "fixed", e->usual_ns / 1e3, vb);
 		if (opt.live) {
 			memmove(live_alerts[1], live_alerts[0],
 				sizeof(live_alerts[0]) * 4);
@@ -1100,6 +1120,17 @@ static int setup_bpf(bool optional)
 	skel->rodata->sched_active = !opt.basic;
 	skel->rodata->collect_details = opt.level >= APP;
 	skel->rodata->collect_slowest = opt.level >= APP && opt.top_n > 0;
+	skel->rodata->collect_snapshots = opt.level >= APP &&
+		(opt.alert_us || opt.adaptive || opt.stuck_ms);
+	skel->rodata->adaptive_ratio = opt.adaptive;
+	skel->rodata->stale_ns = opt.stale_us * 1000ULL;
+	skel->rodata->track_symbols = opt.symbols;
+	skel->rodata->tracing = opt.trace_path != NULL;
+	/* Unused optional maps should not occupy kernel memory. */
+	if (!opt.symbols)
+		bpf_map__set_max_entries(skel->maps.symbols, 1);
+	if (!opt.trace_path)
+		bpf_map__set_max_entries(skel->maps.trace_events, sysconf(_SC_PAGESIZE));
 	memory_active = optional && opt.level >= MEMORY;
 	disk_active = opt.block && optional;
 	if (!disk_active) {
@@ -1147,6 +1178,12 @@ static void usage(FILE *stream, const char *prog)
 		"  -t, --top N          syscall types (default %d), individual calls capped at 8\n"
 		"  --profile NAME       basic, sched, memory, app, full (default)\n"
 		"  --block              include device-wide block I/O events\n"
+		"  --stuck-ms MS        report a syscall still running after MS (default %d, 0 = off)\n"
+		"  --stale-us US        count messages older than US as stale (default %d, 0 = off)\n"
+		"  --adaptive N         alert when a syscall takes N times longer than usual (2-1000)\n"
+		"  --symbols            latency for each market symbol, printed at the end\n"
+		"  --probe-cost         time spent in each eBPF program, printed at the end\n"
+		"  --trace FILE         interactive timeline, open it at ui.perfetto.dev\n"
 		"  -b, --basic          print only the required fields\n"
 		"  -L, --live           live dashboard on stderr\n"
 		"  -U, --no-uprobe      no end-to-end market latency uprobe\n"
@@ -1155,7 +1192,7 @@ static void usage(FILE *stream, const char *prog)
 		"  -v, --verbose        more diagnostics (repeatable)\n"
 		"  -q, --quiet          no diagnostics\n"
 		"  -h, --help           show this help\n",
-		prog, DEFAULT_TOP_N);
+		prog, DEFAULT_TOP_N, DEFAULT_STUCK_MS, DEFAULT_STALE_US);
 }
 
 /* Closed interval check excludes NaN, infinity, and underflow/overflow (errno == ERANGE).
@@ -1202,6 +1239,12 @@ static int parse_args(int argc, char **argv)
 	static const struct option lopts[] = {
 		{ "block", no_argument, NULL, OPT_BLOCK },
 		{ "profile", required_argument, NULL, OPT_PROFILE },
+		{ "stuck-ms", required_argument, NULL, OPT_STUCK_MS },
+		{ "stale-us", required_argument, NULL, OPT_STALE_US },
+		{ "adaptive", required_argument, NULL, OPT_ADAPTIVE },
+		{ "symbols", no_argument, NULL, OPT_SYMBOLS },
+		{ "probe-cost", no_argument, NULL, OPT_PROBE_COST },
+		{ "trace", required_argument, NULL, OPT_TRACE },
 		{ "interval", required_argument, NULL, 'i' },
 		{ "duration", required_argument, NULL, 'd' },
 		{ "output", required_argument, NULL, 'o' },
@@ -1239,6 +1282,30 @@ static int parse_args(int argc, char **argv)
 			opt.level = i;
 			break;
 		}
+		case OPT_STUCK_MS:
+			if (parse_long(optarg, 0, 86400000, &val))
+				return -1;
+			opt.stuck_ms = val;
+			break;
+		case OPT_STALE_US:
+			if (parse_long(optarg, 0, MAX_MSG_AGE_NS / 1000, &val))
+				return -1;
+			opt.stale_us = val;
+			break;
+		case OPT_ADAPTIVE:
+			if (parse_long(optarg, 2, 1000, &val))
+				return -1;
+			opt.adaptive = val;
+			break;
+		case OPT_SYMBOLS:
+			opt.symbols = true;
+			break;
+		case OPT_PROBE_COST:
+			opt.probe_cost = true;
+			break;
+		case OPT_TRACE:
+			opt.trace_path = optarg;
+			break;
 		case 'h':
 			usage(stdout, argv[0]);
 			exit(EXIT_SUCCESS);
@@ -1303,9 +1370,15 @@ static int parse_args(int argc, char **argv)
 	if (opt.basic) {
 		opt.block = false;
 		opt.live = false;
+		if (opt.trace_path) {
+			logmsg(0, "--trace needs the scheduler probes, which --basic disables\n");
+			return -1;
+		}
 	}
 	if (opt.level < FULL)
-		opt.alert_us = 0;
+		opt.alert_us = opt.adaptive = 0;
+	if (opt.no_uprobe)
+		opt.symbols = false;
 	return optind < argc ? 0 : -1;
 }
 
@@ -1334,33 +1407,46 @@ static int add_cli_targets(int argc, char **argv)
 	return 0;
 }
 
-/* Open both paths before truncating either one. Compare the actual descriptors
- * so aliases and hard links cannot redirect diagnostics into the capture. */
+/* Truncate only after every path was opened and checked. Compare the actual
+ * descriptors so aliases and hard links cannot mix two outputs in one file. */
 static int open_outputs(void)
 {
-	struct stat out_stat, log_stat;
+	struct {
+		const char *path;
+		FILE **stream;
+		struct stat st;
+	} files[] = { { opt.out_path, &out, {} }, { opt.log_path, &diag, {} },
+		      { opt.trace_path, &trace_file, {} } };
+	size_t i, j;
 
-	if (opt.out_path && !(out = open_write_nofollow(opt.out_path))) {
-		perror(opt.out_path);
-		return -1;
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		FILE *f = files[i].path ? open_write_nofollow(files[i].path) : *files[i].stream;
+
+		if (files[i].path && !f) {
+			perror(files[i].path);
+			return -1;
+		}
+		*files[i].stream = f;
+		if (f && fstat(fileno(f), &files[i].st)) {
+			perror("fstat");
+			return -1;
+		}
+		for (j = 0; j < i; j++) {
+			/* Both standard streams may share a file if the caller redirected them. */
+			if ((files[i].path || files[j].path) && S_ISREG(files[i].st.st_mode) &&
+			    files[i].st.st_dev == files[j].st.st_dev &&
+			    files[i].st.st_ino == files[j].st.st_ino) {
+				fprintf(stderr, "Output, log and timeline must be distinct\n");
+				return -1;
+			}
+		}
 	}
-	if (opt.log_path && !(diag = open_write_nofollow(opt.log_path))) {
-		perror(opt.log_path);
-		return -1;
-	}
-	if (fstat(fileno(out), &out_stat) || fstat(fileno(diag), &log_stat)) {
-		perror("fstat");
-		return -1;
-	}
-	if ((opt.out_path || opt.log_path) && S_ISREG(out_stat.st_mode) &&
-	    out_stat.st_dev == log_stat.st_dev && out_stat.st_ino == log_stat.st_ino) {
-		fprintf(stderr, "Output and log must be distinct\n");
-		return -1;
-	}
-	if ((opt.log_path && S_ISREG(log_stat.st_mode) && ftruncate(fileno(diag), 0)) ||
-	    (opt.out_path && S_ISREG(out_stat.st_mode) && ftruncate(fileno(out), 0))) {
-		perror("ftruncate");
-		return -1;
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		if (files[i].path && S_ISREG(files[i].st.st_mode) &&
+		    ftruncate(fileno(*files[i].stream), 0)) {
+			perror("ftruncate");
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -1394,10 +1480,9 @@ static int alloc_buffers(void)
 }
 
 /* Emit one sample per target covering the interval from `last` to `now`. */
-static int sample_all(__u64 last, __u64 now)
+static int sample_all(__u64 last, __u64 now, bool finished)
 {
 	double wall_s = (now - last) / 1e9;
-	__u32 nthreads;
 	int i;
 
 	/* Read committed totals before open slices. If a thread switches between
@@ -1411,18 +1496,28 @@ static int sample_all(__u64 last, __u64 now)
 			return -1;
 		}
 	}
-	nthreads = opt.basic ? 0 : load_threads();
+	if (!opt.basic)
+		load_threads();
 	for (i = 0; i < ntargets; i++) {
 		struct target *t = &targets[i];
 
 		/* A followed child that forked without exec has no uprobe yet. */
 		if (!t->done && !t->uprobe_tried)
 			attach_uprobe(t);
-		sample_target(t, wall_s, now, nthreads);
+		sample_target(t, wall_s, now);
 	}
 	edge_count = 0;
 	if (disk_active)
 		print_disks(wall_s);
+	if (!opt.basic) {
+		scan_open_calls(last, now);
+		for (i = 0; i < ntargets; i++) {
+			if (!finished && !targets[i].done)
+				continue;
+			print_diagnosis(&targets[i]);
+			print_symbols(targets[i].pid);
+		}
+	}
 	return fflush(out) || ferror(out) ? -1 : 0;
 }
 
@@ -1436,6 +1531,7 @@ static int observe(struct ring_buffer *rb, __u64 last)
 
 	for (;;) {
 		__u64 next = deadline < end ? deadline : end, now = mono_ns();
+		bool finished;
 		long wait_ms = !stopping && next > now ? (long)((next - now + 999999) / 1000000) : 0;
 		int err;
 
@@ -1458,7 +1554,8 @@ static int observe(struct ring_buffer *rb, __u64 last)
 			return -1;
 		warn_unfollowed();
 		now = mono_ns();
-		if (sample_all(last, now))
+		finished = stopping || now >= end;
+		if (sample_all(last, now, finished))
 			return -1;
 		remove_done_targets();
 		if (opt.live)
@@ -1471,19 +1568,23 @@ static int observe(struct ring_buffer *rb, __u64 last)
 		/* A child process may have been forked during sampling. */
 		if (!ntargets && ring_buffer__consume(rb) < 0)
 			return -1;
-		if (!ntargets) {
+		if (!ntargets)
 			logmsg(1, "observer: all targets exited\n");
-			return 0;
-		}
-		if (stopping || now >= end)
-			return 0;
+		if (finished || !ntargets)
+			break;
 	}
+	if (trace_file) {
+		/* Collect slices that closed while the last sample was being read. */
+		ring_buffer__consume(rb);
+		finish_trace(last);
+	}
+	return 0;
 }
 
 int main(int argc, char **argv)
 {
 	struct ring_buffer *rb = NULL;
-	int ret = 1, err, i;
+	int ret = 1, err, i, stats_fd = -1;
 	__u64 first;
 
 	out = stdout;
@@ -1533,6 +1634,17 @@ int main(int argc, char **argv)
 		logmsg(0, "Failed to create ring buffer\n");
 		goto out;
 	}
+	if (trace_file && ring_buffer__add(rb, bpf_map__fd(skel->maps.trace_events),
+					   on_trace, NULL)) {
+		logmsg(0, "Failed to create the timeline buffer\n");
+		goto out;
+	}
+	if (opt.probe_cost) {
+		/* The kernel times programs for as long as this descriptor stays open. */
+		stats_fd = bpf_enable_stats(BPF_STATS_RUN_TIME);
+		if (stats_fd < 0)
+			logmsg(0, "observer: probe cost unavailable: %s\n", strerror(errno));
+	}
 
 	first = mono_ns();
 	for (i = 0; i < ntargets; i++) {
@@ -1551,6 +1663,10 @@ int main(int argc, char **argv)
 		logmsg(1, "Watching PID %d\n", targets[i].pid);
 
 	ret = observe(rb, first) ? 1 : 0;
+	if (stats_fd >= 0)
+		print_probe_cost();
+	if (fflush(out))
+		ret = 1;
 
 out:
 	if (rb)
@@ -1558,6 +1674,8 @@ out:
 	ring_buffer__free(rb);
 	for (i = 0; i < ntargets; i++)
 		close_target(&targets[i]);
+	if (stats_fd >= 0)
+		close(stats_fd);
 	observer_bpf__destroy(skel);
 	free(slow_cpu);
 	free(stats_percpu);
@@ -1565,6 +1683,8 @@ out:
 	free(thread_keys);
 	free(thread_vals);
 	if (out && out != stdout && fclose(out))
+		ret = 1;
+	if (trace_file && fclose(trace_file))
 		ret = 1;
 	if (diag && diag != stderr && fclose(diag))
 		ret = 1;
