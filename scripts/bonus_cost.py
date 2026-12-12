@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import random
+import select
 import statistics
 import subprocess as sp
+import sys
 import tempfile
 
 from check import ROOT, stop_observer, stop_target, wait_ready
@@ -42,13 +44,14 @@ BYSTANDER = "bystander"
 
 def trial(observer, config, operation, count, tmp):
     with ExitStack() as cleanup:
-        def start(pin):
-            p = sp.Popen(["taskset", "-c", pin, LOAD, operation, str(count)],
+        def start(pin, n):
+            p = sp.Popen(["taskset", "-c", pin, LOAD, operation, str(n)],
                          stdin=sp.PIPE, stdout=sp.PIPE, text=True, start_new_session=True)
             cleanup.callback(stop_target, p)
             return p
-        load = start("1")
-        watched = start("0") if config == BYSTANDER else load
+        load = start("1", count)
+        # In bystander mode, give the idle watched process count=1 so it exits immediately once released.
+        watched = start("0", 1) if config == BYSTANDER else load
         args = CONFIGS.get(config, [])
         obs = None
         log = tmp / "log"
@@ -64,7 +67,14 @@ def trial(observer, config, operation, count, tmp):
         result = {"ns": float(load.communicate(timeout=120)[0])}
         if obs:
             if watched is not load:
-                watched.communicate(timeout=120)
+                watched.communicate(timeout=30)
+            # Wait with a timeout via pidfd before calling os.wait4() so a stuck observer cannot hang forever.
+            pfd = os.pidfd_open(obs.pid)
+            try:
+                if not select.select([pfd], [], [], 30)[0]:
+                    raise RuntimeError(f"Observer timed out after target exit:\n{log.read_text()}")
+            finally:
+                os.close(pfd)
             _, status, usage = os.wait4(obs.pid, 0)
             obs.returncode = os.waitstatus_to_exitcode(status)
             if obs.returncode:
@@ -84,6 +94,8 @@ def main():
     parser.add_argument("--output", default=ROOT / "results/bonus/cost.json", type=Path)
     parser.add_argument("--configs", nargs="*", default=[*CONFIGS, BYSTANDER])
     args = parser.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("scripts/bonus_cost.py must be run as root (for eBPF observer).")
     jobs = [(c, op) for c in args.configs for op in OPERATIONS]
     runs = {job: [] for job in jobs}
     rng = random.Random(42)

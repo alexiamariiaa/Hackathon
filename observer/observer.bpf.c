@@ -236,16 +236,8 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 	t = get_tstate((__u32)pid_tgid, pid_tgid >> 32, true, ts);
 	if (!t)
 		return 0;
-	if (collect_details) {
-		__u32 nr = (__u32)ctx->id;
-		__u8 *cls = bpf_map_lookup_elem(&sc_class, &nr);
-
-		t->sc_start = ts;
-		t->sc_nr = nr;
-		if (cls && *cls)
-			identify_fd(t, ctx->args[0]);
-	}
-	/* Alerts and stuck calls report what happened since this entry. */
+	/* Write snapshots before publishing sc_start so lockless user-space reads
+	 * never pair a new sc_start with stale snap_* counters (avoiding underflow). */
 	if (collect_snapshots) {
 		t->snap_blocked_ns = t->blocked_ns;
 		t->snap_runq_ns = t->runq_ns;
@@ -253,6 +245,17 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 		t->snap_migrations = t->migrations;
 		t->snap_faults = t->faults;
 		t->snap_voluntary = t->voluntary;
+		barrier();
+	}
+	if (collect_details) {
+		__u32 nr = (__u32)ctx->id;
+		__u8 *cls = bpf_map_lookup_elem(&sc_class, &nr);
+
+		/* Keep return_nr intact (it is < MAX_SYSCALL_NR); clamp out-of-range IDs. */
+		t->sc_nr = nr < MAX_SYSCALL_NR ? nr : MAX_SYSCALL_NR - 1;
+		t->sc_start = ts;
+		if (cls && *cls)
+			identify_fd(t, ctx->args[0]);
 	}
 	return 0;
 }
@@ -264,7 +267,7 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 	__u32 tgid = pid_tgid >> 32, tid = (__u32)pid_tgid;
 	struct sc_key key;
 	__u64 usual = 0;
-	bool slow;
+	bool slow, unusual = false;
 	struct ext_stats *e = get_ext(tgid);
 	struct sc_val *v;
 	struct tstate *t = NULL;
@@ -305,7 +308,7 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 		count_failure();
 	if (v) {
 		if (adaptive_ratio)
-			usual = check_unusual(v, duration);
+			unusual = check_unusual(v, duration, &usual);
 		__sync_fetch_and_add(&v->count, 1);
 		__sync_fetch_and_add(&v->total_ns, duration);
 		if (ret < 0)
@@ -340,7 +343,7 @@ static __always_inline void account_syscall_ext(__u64 pid_tgid, __u32 nr,
 
 	/* Slow-syscall alerts carry only the counter deltas accumulated during this call. */
 	slow = alert_ns && duration >= alert_ns;
-	if (!slow && !usual)
+	if (!slow && !unusual)
 		return;
 	if (!t)
 		t = bpf_map_lookup_elem(&threads, &tid);
@@ -669,7 +672,8 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev,
 			if (t->off_kind == OFF_RUNNABLE && now > t->runnable_ts) {
 				__u64 d = now - t->runnable_ts;
 
-				if (t->woken)
+				/* Skip zero-duration blocked slices for newly created threads (off_ts == runnable_ts). */
+				if (t->woken && t->runnable_ts > t->off_ts)
 					trace(TR_BLOCKED, ntgid, ntid, 0, t->off_ts,
 					      t->runnable_ts, 0, NULL);
 				trace(TR_RUNNABLE, ntgid, ntid, 0, t->runnable_ts, now,

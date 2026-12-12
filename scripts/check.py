@@ -349,11 +349,14 @@ def observe(tmp, name, args, script=None, argv=None, cwd=None):
     """Hold the target at a barrier, attach the observer and return its events."""
     log, output = tmp / f"{name}.log", tmp / f"{name}.json"
     argv = argv or [sys.executable, "-c", "import sys; sys.stdin.readline()\n" + script]
-    target = sp.Popen(argv, stdin=sp.PIPE, stdout=sp.DEVNULL, cwd=cwd)
-    observer = None
-    try:
+    # Use a dedicated session and stop_target/stop_observer so even SIGSTOP-paused
+    # targets are resumed and reaped cleanly if a test fails.
+    target = sp.Popen(argv, stdin=sp.PIPE, stdout=sp.DEVNULL, cwd=cwd, start_new_session=True)
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_target, target)
         with log.open("w") as err, output.open("w") as out:
             observer = sp.Popen(command(*args, target.pid), stdout=out, stderr=err)
+            cleanup.callback(stop_observer, observer)
             wait_ready(observer, log)
             target.stdin.write(b"\n")
             target.stdin.flush()
@@ -361,13 +364,6 @@ def observe(tmp, name, args, script=None, argv=None, cwd=None):
             assert target.wait(timeout=4) == 0
         validate(output)
         return target.pid, [json.loads(line) for line in output.read_text().splitlines()]
-    finally:
-        if observer and observer.poll() is None:
-            send_observer_signal(observer)
-            observer.wait(timeout=4)
-        if target.poll() is None:
-            target.terminate()
-            target.wait(timeout=4)
 
 
 def pick(events, kind):
@@ -441,8 +437,10 @@ def message_test(tmp):
         server = sp.Popen([binary / "md-unix-producer"], cwd=work, stdout=sp.DEVNULL)
         try:
             until = time.monotonic() + 3
-            while not socket.exists() and time.monotonic() < until:
+            while not socket.exists() and time.monotonic() < until and server.poll() is None:
                 time.sleep(.01)
+            if not socket.exists():
+                raise RuntimeError("Producer did not create socket")
             trace = tmp / f"{name}.trace"
             _, events = observe(tmp, name, ["-s", "--symbols", "-t", "512", "--trace", trace,
                                             "--stale-us", stale], cwd=work,
@@ -452,6 +450,8 @@ def message_test(tmp):
             if server.poll() is None:
                 server.terminate()
                 server.wait(timeout=3)
+            # Clean up any leftover socket if our producer crashed or had to be terminated.
+            if server.returncode != 0:
                 socket.unlink(missing_ok=True)
         samples = pick(events, "sample")
         assert sum(r["messages"] for r in samples) == 100

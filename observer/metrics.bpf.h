@@ -92,16 +92,20 @@ static __always_inline void record_symbol(const struct symbol_key *key, __u64 ag
 		v->max_ns = age;
 }
 
-/* Compare with the usual duration before this call, then update it.
- * Returns the usual duration if the call is unusually slow, otherwise zero. */
-static __always_inline __u64 check_unusual(struct sc_val *v, __u64 duration)
+/* Compare with the usual duration before this call, then update the moving average.
+ * Returns true when unusually slow (even if usual_ns decayed to 0 on sub-16ns calls)
+ * and writes the pre-call usual duration to *usual_out. */
+static __always_inline bool check_unusual(struct sc_val *v, __u64 duration,
+					  __u64 *usual_out)
 {
 	__u64 usual = v->usual_ns;
+	/* Divide instead of multiplying to avoid 64-bit overflow on large usual values. */
 	bool slow = v->count >= ADAPT_MIN_CALLS && duration >= ADAPT_MIN_NS &&
-		    duration > usual * adaptive_ratio;
+		    duration / adaptive_ratio > usual;
 
 	v->usual_ns = v->count ? usual - usual / 16 + duration / 16 : duration;
-	return slow ? usual : 0;
+	*usual_out = usual;
+	return slow;
 }
 
 /* Two alternating lists per CPU let user space read the finished interval

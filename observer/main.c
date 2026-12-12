@@ -805,6 +805,7 @@ static void forget_pid(pid_t pid)
 	if (opt.level < APP)
 		return;
 	release_resources(pid);
+	release_symbols(pid);
 	for (sc.nr = 0; sc.nr < MAX_SYSCALL_NR; sc.nr++)
 		bpf_map_delete_elem(fd, &sc);
 }
@@ -1208,15 +1209,25 @@ static int parse_double(const char *str, double min, double max, double *val)
 	return 0;
 }
 
-/* Open output/log files with O_NOFOLLOW to refuse symlinks:
- * the observer runs as root (sudo), so following symlinks could clobber arbitrary files. */
+/* Open output/log/trace files with O_NOFOLLOW and O_NONBLOCK so symlinks and
+ * blocking FIFOs cannot clobber files or hang the observer when running as root. */
 static FILE *open_write_nofollow(const char *path)
 {
-	int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+	int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+	struct stat st;
 	FILE *f;
 
 	if (fd < 0)
 		return NULL;
+	if (fstat(fd, &st) || S_ISFIFO(st.st_mode)) {
+		close(fd);
+		errno = S_ISFIFO(st.st_mode) ? EINVAL : errno;
+		return NULL;
+	}
+	/* Clear O_NONBLOCK once we know it is not a FIFO so stdio writes stay blocking. */
+	int flags = fcntl(fd, F_GETFL);
+	if (flags >= 0)
+		fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 	f = fdopen(fd, "w");
 	if (!f)
 		close(fd);
@@ -1363,10 +1374,17 @@ static int parse_args(int argc, char **argv)
 	if (opt.basic)
 		opt.level = CORE;
 	opt.basic = opt.level == CORE;
-	if (opt.level < APP)
+	if (opt.level < APP) {
 		opt.no_uprobe = true;
-	if (opt.no_uprobe)
+		/* Stuck-syscall detection requires collect_details (t->sc_start). */
+		opt.stuck_ms = 0;
+	}
+	if (opt.no_uprobe) {
 		opt.stop_on_exec = false;
+		opt.symbols = false;
+		/* Do not advertise a stale threshold when message uprobes are disabled. */
+		opt.stale_us = 0;
+	}
 	if (opt.basic) {
 		opt.block = false;
 		opt.live = false;
@@ -1377,8 +1395,6 @@ static int parse_args(int argc, char **argv)
 	}
 	if (opt.level < FULL)
 		opt.alert_us = opt.adaptive = 0;
-	if (opt.no_uprobe)
-		opt.symbols = false;
 	return optind < argc ? 0 : -1;
 }
 
@@ -1574,9 +1590,12 @@ static int observe(struct ring_buffer *rb, __u64 last)
 			break;
 	}
 	if (trace_file) {
-		/* Collect slices that closed while the last sample was being read. */
+		/* Drain slices that closed during the last sample, then refresh thread states
+		 * so finish_trace() only closes slices that are genuinely still open. */
 		ring_buffer__consume(rb);
-		finish_trace(last);
+		if (!opt.basic && ntargets)
+			load_threads();
+		finish_trace(mono_ns());
 	}
 	return 0;
 }
@@ -1684,8 +1703,12 @@ out:
 	free(thread_vals);
 	if (out && out != stdout && fclose(out))
 		ret = 1;
-	if (trace_file && fclose(trace_file))
-		ret = 1;
+	if (trace_file) {
+		/* Ensure the Chrome Trace JSON array is always valid even on early error exit. */
+		close_trace_json();
+		if (fclose(trace_file))
+			ret = 1;
+	}
 	if (diag && diag != stderr && fclose(diag))
 		ret = 1;
 	return read_errors ? 1 : ret;

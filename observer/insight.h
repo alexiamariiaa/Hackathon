@@ -44,8 +44,11 @@ static void scan_open_calls(__u64 last, __u64 now)
 		if (!opt.stuck_ms || age < opt.stuck_ms * 1000000ULL ||
 		    (last > t->sc_start && last - t->sc_start >= opt.stuck_ms * 1000000ULL))
 			continue;
-		blocked = t->blocked_ns - t->snap_blocked_ns;
-		queued = t->runq_ns - t->snap_runq_ns;
+		/* Guard against unsigned underflow from a torn lockless map snapshot. */
+		blocked = t->blocked_ns >= t->snap_blocked_ns ?
+			  t->blocked_ns - t->snap_blocked_ns : 0;
+		queued = t->runq_ns >= t->snap_runq_ns ?
+			 t->runq_ns - t->snap_runq_ns : 0;
 		if (!t->on_cpu && t->off_kind == OFF_BLOCKED && now > t->off_ts)
 			blocked += now - t->off_ts;
 		else if (!t->on_cpu && t->off_kind == OFF_RUNNABLE && now > t->runnable_ts)
@@ -235,6 +238,30 @@ static void print_symbols(pid_t pid)
 		bpf_map_delete_elem(fd, &rows[i].key);
 }
 
+/* Remove all symbol-latency entries belonging to `pid` from the BPF map. */
+static void release_symbols(pid_t pid)
+{
+	int fd = bpf_map__fd(skel->maps.symbols);
+	struct symbol_key del[256];
+	unsigned int n;
+
+	if (!opt.symbols)
+		return;
+	do {
+		struct symbol_key k, next, *prev = NULL;
+
+		n = 0;
+		while (n < ARRAY_SIZE(del) && !bpf_map_get_next_key(fd, prev, &next)) {
+			k = next;
+			prev = &k;
+			if (k.tgid == (__u32)pid)
+				del[n++] = k;
+		}
+		for (unsigned int i = 0; i < n; i++)
+			bpf_map_delete_elem(fd, &del[i]);
+	} while (n == ARRAY_SIZE(del));
+}
+
 /* ---- Cost of each probe ---- */
 
 struct probe_row {
@@ -283,6 +310,14 @@ static void print_probe_cost(void)
 
 static FILE *trace_file;
 static bool trace_started;
+static bool trace_closed;
+
+/* Remember the latest slice end timestamp per (tid, track) so finish_trace()
+ * never emits an open slice that overlaps a finished slice drained from the ring buffer. */
+static struct {
+	__u32 tid;
+	__u64 end[2];
+} track_last[4096];
 
 static void trace_entry(void)
 {
@@ -295,6 +330,16 @@ static void trace_entry(void)
 static void trace_slice(__u32 tgid, __u32 tid, bool syscalls, const char *name,
 			__u64 ts, __u64 dur)
 {
+	unsigned int slot = tid % ARRAY_SIZE(track_last);
+	__u64 end = ts + dur;
+
+	if (track_last[slot].tid != tid) {
+		track_last[slot].tid = tid;
+		track_last[slot].end[0] = 0;
+		track_last[slot].end[1] = 0;
+	}
+	if (end > track_last[slot].end[syscalls])
+		track_last[slot].end[syscalls] = end;
 	trace_entry();
 	fprintf(trace_file, "{\"ph\":\"X\",\"pid\":%u,\"tid\":%llu,\"ts\":%.3f,\"dur\":%.3f,\"name\":\"%s\"",
 		tgid, tid * 2ULL + syscalls, ts / 1e3, dur / 1e3, name);
@@ -356,6 +401,15 @@ static int on_trace(void *ctx, void *data, size_t size)
 	return 0;
 }
 
+/* Always close the JSON array, even on early error exit. */
+static void close_trace_json(void)
+{
+	if (!trace_file || trace_closed)
+		return;
+	fputs(trace_started ? "\n]\n" : "[]\n", trace_file);
+	trace_closed = true;
+}
+
 /* Slices still open at the end never went through the buffer. Without them, a thread
  * blocked forever would be missing from the period that matters. */
 static void finish_trace(__u64 now)
@@ -364,22 +418,28 @@ static void finish_trace(__u64 now)
 
 	for (__u32 i = 0; i < nthreads; i++) {
 		const struct tstate *t = &thread_vals[i];
+		__u32 tid = thread_keys[i];
+		unsigned int slot = tid % ARRAY_SIZE(track_last);
 		__u64 from = t->on_cpu ? t->on_ts :
 			     t->off_kind == OFF_RUNNABLE ? t->runnable_ts : t->off_ts;
 
 		if (!find_target(t->tgid))
 			continue;
+		/* Clamp `from` past any finished slice already emitted on this track. */
+		if (track_last[slot].tid == tid && from < track_last[slot].end[0])
+			from = track_last[slot].end[0];
 		if (from && from < now) {
-			trace_slice(t->tgid, thread_keys[i], false, thread_state(t), from, now - from);
+			trace_slice(t->tgid, tid, false, thread_state(t), from, now - from);
 			fputc('}', trace_file);
 		}
-		if (call_in_progress(t, thread_keys[i], now)) {
-			trace_slice(t->tgid, thread_keys[i], true,
+		if (call_in_progress(t, tid, now) &&
+		    !(track_last[slot].tid == tid && t->sc_start < track_last[slot].end[1])) {
+			trace_slice(t->tgid, tid, true,
 				    sc_name(t->sc_nr, name, sizeof(name)), t->sc_start, now - t->sc_start);
 			fputs(",\"args\":{\"unfinished\":true}}", trace_file);
 		}
 	}
-	fputs(trace_started ? "\n]\n" : "[]\n", trace_file);
+	close_trace_json();
 	if (skel->bss->trace_dropped)
 		logmsg(0, "observer: the timeline misses %llu segments (buffer full)\n",
 		       skel->bss->trace_dropped);

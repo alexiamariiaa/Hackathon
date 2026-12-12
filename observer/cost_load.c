@@ -30,6 +30,7 @@ static __attribute__((noinline)) int map_set(void *map, const char *symbol, unsi
 
 static int ping[2], pong[2], zero_fd;
 static char *pages;
+static long page_size;
 
 static void check(int failed, const char *what)
 {
@@ -75,9 +76,10 @@ static void do_switch(long i)
 
 static void do_fault(long i)
 {
+	/* Use runtime page_size so each iteration triggers a fault on 16K/64K ARM64 kernels too. */
 	if (i % PAGES == 0)
-		check(madvise(pages, PAGES * 4096, MADV_DONTNEED), "madvise");
-	pages[(i % PAGES) * 4096] = 1;
+		check(madvise(pages, (size_t)PAGES * page_size, MADV_DONTNEED), "madvise");
+	pages[(i % PAGES) * page_size] = 1;
 }
 
 static void do_message(long i)
@@ -114,10 +116,12 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Unknown operation: %s\n", argv[1]);
 		return EXIT_FAILURE;
 	}
+	page_size = sysconf(_SC_PAGESIZE);
+	check(page_size <= 0, "sysconf(_SC_PAGESIZE)");
 	zero_fd = open("/dev/zero", O_RDONLY);
 	check(zero_fd < 0, "/dev/zero");
-	pages = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	check(pages == MAP_FAILED || madvise(pages, PAGES * 4096, MADV_NOHUGEPAGE), "mmap");
+	pages = mmap(NULL, (size_t)PAGES * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	check(pages == MAP_FAILED || madvise(pages, (size_t)PAGES * page_size, MADV_NOHUGEPAGE), "mmap");
 	check(pipe(ping) || pipe(pong), "pipe");
 	check(pthread_create(&thread, NULL, echo, NULL), "pthread_create");
 
