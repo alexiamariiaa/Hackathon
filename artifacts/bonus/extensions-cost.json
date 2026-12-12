@@ -1,0 +1,12 @@
+{
+  "workload": "dd if=/dev/zero of=/dev/null bs=1 count=400000",
+  "machine": "12 CPUs, kernel 7.0.0-48-generic",
+  "ns_per_syscall": {
+    "fără observer": [148, 153, 145],
+    "înainte de extensii": [499, 492, 469],
+    "cu extensiile implicite": [473, 495, 495],
+    "+ --adaptive 20": [487, 470, 469],
+    "+ --probe-cost": [509, 492, 524],
+    "+ --trace": [591, 567, 562]
+  }
+}
